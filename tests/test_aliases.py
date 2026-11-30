@@ -329,15 +329,15 @@ class AliasFileTests(unittest.TestCase):
         self.make_template({"C5": "F2_1(B5,A5)"})
         first = self.make_source("正权重.xlsx", 100, "3%")
         negative = self.make_source("抵消权重.xlsx", -100, "5%")
-        error = self.assert_batch_fails([first, negative])
-        notices = [issue for issue in error.issues if issue.code == "zero_weight"]
+        result = self.run_batch([first, negative])
+        notices = [issue for issue in result.issues if issue.code == "zero_weight"]
         self.assertEqual(len(notices), 1)
         notice = notices[0]
-        self.assertEqual(notice.severity, "error")
+        self.assertEqual(notice.severity, "warning")
         self.assertEqual((notice.source_file, notice.source_sheet, notice.source_cell), ("", "", ""))
         self.assertEqual((notice.template_sheet, notice.template_cell), ("业务明细", "C5"))
         self.assertTrue(any(issue.code == "negative_weight" and issue.source_cell == "A5"
-                            for issue in error.issues))
+                            for issue in result.issues))
 
     def test_average_alias_file_count_includes_blanks_but_excludes_duplicates_and_locks(self):
         self.write_config({"F1_1": "AVG"})
@@ -436,7 +436,6 @@ class AliasFileTests(unittest.TestCase):
             ("F1_99(A5)", "invalid_rule"),
             ("F1_2(A5,B5)", "invalid_rule"),
             ("F2_1(B5)", "invalid_rule"),
-            ("=F1_1(A5)", "template_formula_not_supported"),
         )
         for expression, code in cases:
             with self.subTest(expression=expression):

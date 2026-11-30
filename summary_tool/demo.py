@@ -271,7 +271,7 @@ def _make_source(source: _Source, error: str | None = None) -> Workbook:
         _finish(ledger, "D", 14)
     elif error == "非法数值":
         details["C5"] = "这不是合法金额"
-        details["C5"].comment = Comment("异常示例：非空文字必须报错，不可按0处理。", "Z.ai")
+        details["C5"].comment = Comment("文字兼容示例：非数值文字按空白0处理，COUNT不计数、MAX/MIN忽略；运行日志记录原值和位置。", "Z.ai")
         _finish(details, "F", 20)
     elif error == "公式无缓存":
         details["C5"] = "=SUM(500000,500000)"
@@ -302,7 +302,7 @@ def _make_template() -> Workbook:
     # generated provenance rather than replace a template author's notes.
     for coordinate in ("D8", "F8"):
         details[coordinate] = "无有效权重"
-        details[coordinate].comment = Comment("此示例的所有源权重为空，故不设置WAVG指令。WAVG总权重为0时会报错。", "Z.ai")
+        details[coordinate].comment = Comment("此示例保留无有效权重提示文字；实际模板可以填写WAVG，所有来源权重为空或0时结果留空并追加批注。", "Z.ai")
     details["C5"].comment = Comment(
         "工具指令不加等号，从各源文件的同名表、指定坐标取数。默认绑定FUN_1=SUM、FUN_3=AVG、FUN_2=WAVG；"
         "运行时仅由主程序同目录config.xlsx的函数映射页配置，模板目录不另放配置副本。"
@@ -412,7 +412,7 @@ def create_demo_assets(base_dir: Path, *, force: bool = False) -> DemoAssets:
         "function_bindings": {"FUN_1": "SUM", "FUN_3": "AVG", "FUN_2": "WAVG",
                               "FUN_4": "MAX", "FUN_5": "MIN", "FUN_6": "COUNT"},
         "function_counts": {"SUM": 15, "AVG": 9, "WAVG": 10, "MAX": 9, "MIN": 9, "COUNT": 9},
-        "加权约定": "空白利率按0%，对应权重仍进入分母且须提醒；真实零利率有效且不提醒；总权重为0报错，故D8/F8仅显示无有效权重。",
+        "加权约定": "空白利率按0%，对应权重仍进入分母且须提醒；真实零利率有效且不提醒；全部权重为0或空白、正负权重抵消为0时WAVG结果留空并加批注。本例D8/F8保留无有效权重提示文字。",
         "算术均值约定": "FUN_3默认绑定AVG，取三家机构C列余额之和除以3；空白余额按0，三家全部计入分母，不按非空个数计算；G10取各机构C10数值合计的均值。",
         "极值约定": "FUN_4默认MAX、FUN_5默认MIN；忽略None与空白，真实0有效；保留全部并列来源。全空按约定输出0，无有效数值、无极值来源。H/I列金额两位小数。",
         "计数约定": "FUN_6默认COUNT，只统计非空有效数值个数，真实0有效；全空为0；J列数值格式为整数0。",

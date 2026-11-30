@@ -42,6 +42,8 @@ class FunctionResult:
     notices: tuple[CalculationNotice, ...] = ()
     sources: tuple[ResultSource, ...] = ()
     source_note: str = ""
+    # A blank result clears the output cell; value is ignored in that case.
+    is_blank: bool = False
 
 
 class Calculator(Protocol):
@@ -132,6 +134,10 @@ class RatioCalculator:
 
     def finish(self, source_count: int) -> FunctionResult:
         if not self.denominator:
+            if not self.numerator:
+                message = "RATIO 分子和分母合计均为0，无法计算合计比率，结果留空；请结合业务核对无业务或正负抵消情况。"
+                notice = CalculationNotice("info", "empty_ratio", message)
+                return FunctionResult(Decimal(0), (notice,), source_note=message, is_blank=True)
             notice = CalculationNotice(
                 "error", "zero_denominator", "RATIO 分母合计为0，无法计算合计比率，请核对空白、零值或正负抵消。",
             )
@@ -143,9 +149,13 @@ class WeightedAverageCalculator:
     def __init__(self):
         self.numerator = Decimal(0)
         self.denominator = Decimal(0)
+        self.has_nonzero_weight = False
+        self.has_nonzero_rate = False
 
     def add(self, values: Sequence[NumberInput]) -> tuple[CalculationNotice, ...]:
         rate, weight = values
+        self.has_nonzero_weight |= bool(weight.value)
+        self.has_nonzero_rate |= bool(rate.value)
         self.numerator += rate.value * weight.value
         self.denominator += weight.value
         notices = []
@@ -160,12 +170,20 @@ class WeightedAverageCalculator:
         return tuple(notices)
 
     def finish(self, source_count: int) -> FunctionResult:
-        if not self.denominator:
-            notice = CalculationNotice(
-                "error", "zero_weight",
-                "WAVG 权重合计为0，无法计算加权平均值，请核对空白、零权重或正负抵消。",
+        if not self.has_nonzero_weight:
+            message = (
+                "所有来源机构的对应权重均为0或空白，但存在非0数值，无法加权，结果留空；请核对利率与余额或发生额是否对应。"
+                if self.has_nonzero_rate else
+                "所有来源机构的对应权重均为0或空白，无可用加权数据，结果留空；余额和利率均为0时属于正常无业务情况。"
             )
-            return FunctionResult(Decimal(0), (notice,))
+            notice = CalculationNotice("warning" if self.has_nonzero_rate else "info", "no_weight_data", message)
+            return FunctionResult(Decimal(0), (notice,), source_note=message, is_blank=True)
+        if not self.denominator:
+            message = "WAVG 正负权重相互抵消，权重合计为0，无法计算加权平均值，结果留空；请核对业务口径。"
+            notice = CalculationNotice(
+                "warning", "zero_weight", message,
+            )
+            return FunctionResult(Decimal(0), (notice,), source_note=message, is_blank=True)
         return FunctionResult(self.numerator / self.denominator)
 
 

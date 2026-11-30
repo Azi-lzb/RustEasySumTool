@@ -171,7 +171,7 @@ class ProductRatioFileTests(unittest.TestCase):
             self.write_workbook(self.template.name, {"D5": f"{operation}(A5,B5)"})
             for coordinate in ("A5", "B5"):
                 with self.subTest(operation=operation, coordinate=coordinate):
-                    source = self.write_workbook("错误.xlsx", {"A5": 1, "B5": 2, coordinate: "非法数值"})
+                    source = self.write_workbook("错误.xlsx", {"A5": 1, "B5": 2, coordinate: True})
                     with self.assertRaises(AggregationError) as caught:
                         self.run_batch([source])
                     error = next(issue for issue in caught.exception.issues if issue.code == "invalid_number")

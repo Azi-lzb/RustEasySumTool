@@ -207,7 +207,7 @@ class SummaryMenuTests(unittest.TestCase):
             mock.call.select_output_directory(),
         ])
 
-    def test_failure_prints_only_brief_message_and_first_error_description(self):
+    def test_failure_prints_brief_message_and_every_error_description(self):
         warning = SimpleNamespace(severity="warning", describe=mock.Mock())
         first = SimpleNamespace(
             severity="error", describe=mock.Mock(return_value="模板.xlsx / 明细!A1：规则无效"),
@@ -216,14 +216,15 @@ class SummaryMenuTests(unittest.TestCase):
         def issues():
             yield warning
             yield first
-            raise AssertionError("找到首个错误后不应继续遍历")
+            yield SimpleNamespace(severity="error", describe=lambda: "源乙.xlsx / 明细!B2：数据错误")
 
         error = RuntimeError("模板规则有误\n不应显示的多行详情")
         error.issues = issues()
         cli.print_failure(error)
         self.assertEqual(self._output().splitlines(), [
             "汇总失败：模板规则有误",
-            "首个错误位置：模板.xlsx / 明细!A1：规则无效",
+            "模板.xlsx / 明细!A1：规则无效",
+            "源乙.xlsx / 明细!B2：数据错误",
         ])
         warning.describe.assert_not_called()
         first.describe.assert_called_once_with()
@@ -248,10 +249,10 @@ class SummaryMenuTests(unittest.TestCase):
         self.assertIn("汇总失败：数据不可用", self._output())
         self.assertIn("明细!B2", self._output())
         self.assertNotIn("详细提醒", self._output())
-        self.assertNotIn("后续错误", self._output())
+        self.assertIn("后续错误", self._output())
         self.assertNotIn("汇总完成", self._output())
         warning.describe.assert_not_called()
-        later.describe.assert_not_called()
+        later.describe.assert_called_once_with()
         self.context.__exit__.assert_called_once_with(None, None, None)
 
     def test_dialog_failure_releases_context_and_does_not_start_engine(self):

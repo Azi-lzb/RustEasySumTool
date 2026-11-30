@@ -61,8 +61,11 @@ def _checked_index(value: object, count: int, label: str, rule: TemplateRule) ->
 
 def _comment_candidates(
     algorithm: str, preview: list[_PreviewSource], total: int, note: str,
+    blank_result: bool = False,
 ) -> Iterator[str]:
-    if total > 1:
+    if blank_result:
+        summary = "结果留空，完整说明见运行日志"
+    elif total > 1:
         summary = f"并列共{total}个，完整来源见运行日志"
     elif total:
         summary = "来源共1个，完整来源见运行日志"
@@ -77,7 +80,7 @@ def _comment_candidates(
             f"完整路径：{path}",
         ))
     if not total:
-        lines.append("无有效数值，未记录来源文件。")
+        lines.append("未计算结果，详见说明。" if blank_result else "无有效数值，未记录来源文件。")
     if note:
         lines.append(f"说明：{note}")
     if total > len(preview):
@@ -99,7 +102,7 @@ def _comment_candidates(
     yield "\n".join(lines)
     yield "\n".join((_SECTION_HEADER, f"算法：{compact_algorithm}", summary))
     yield "\n".join((_SECTION_HEADER, summary))
-    hint = "完整来源见运行日志" if total else "无有效数值，完整说明见运行日志"
+    hint = "结果留空，完整说明见运行日志" if blank_result else "完整来源见运行日志" if total else "无有效数值，完整说明见运行日志"
     yield f"——\n{hint}"
 
 
@@ -146,7 +149,7 @@ def append_result_provenance(
     prefix = original_text + "\n\n" if original_text else ""
     available = _COMMENT_LIMIT - _utf16_length(prefix)
     section = next((
-        candidate for candidate in _comment_candidates(algorithm, preview, total, note)
+        candidate for candidate in _comment_candidates(algorithm, preview, total, note, calculated.is_blank)
         if _utf16_length(candidate) <= available
     ), None)
     if section is None:

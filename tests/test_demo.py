@@ -669,6 +669,12 @@ class DemoAggregationTests(_FixtureCase):
         for source, code in zip(self.assets.error_paths, codes):
             with self.subTest(source=source.name):
                 output = self.directory / f"不应生成-{source.stem}.xlsx"
+                if code == "invalid_number":
+                    result = self.aggregate(self.assets.template_path, (*self.assets.source_paths, source), output,
+                                            config_path=self.config_path)
+                    self.assertTrue(any(issue.code == "text_as_zero" for issue in result.issues))
+                    self.assertEqual({path: self.digest(path) for path in tracked_paths}, before)
+                    continue
                 with self.assertRaises(self.aggregation_error) as caught:
                     self.aggregate(self.assets.template_path, (*self.assets.source_paths, source), output,
                                    config_path=self.config_path)
@@ -709,20 +715,21 @@ class DemoAggregationTests(_FixtureCase):
         self.assert_expected_values(actual)
         self.assertFalse(any(issue.code == "missing_sheet" for issue in result.issues))
 
-    def test_excel_formula_in_template_is_rejected_without_publishing(self):
+    def test_excel_formula_in_template_is_preserved_for_recalculation(self):
         template = self.directory / "误写等号的模板.xlsx"
         workbook = self.workbook(self.assets.template_path)
         workbook["业务明细"]["C10"] = "=SUM(C5:C9)"
         workbook.save(template)
         before = self.digest(template)
         output = self.directory / "普通公式不应发布.xlsx"
-        with self.assertRaises(self.aggregation_error) as caught:
-            self.aggregate(template, self.assets.source_paths, output, config_path=self.config_path)
-        self.assertFalse(output.exists())
+        result = self.aggregate(template, self.assets.source_paths, output, config_path=self.config_path)
+        actual = self.workbook(output)
+        self.assertEqual(actual["业务明细"]["C10"].value, "=SUM(C5:C9)")
+        self.assertTrue(actual.calculation.fullCalcOnLoad)
         self.assertEqual(self.digest(template), before)
-        self.assertTrue(any(issue.code == "template_formula_not_supported"
+        self.assertTrue(any(issue.code == "template_formula_ignored"
                             and issue.template_sheet == "业务明细" and issue.template_cell == "C10"
-                            for issue in caught.exception.issues))
+                            for issue in result.issues))
 
 
 if __name__ == "__main__":

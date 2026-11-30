@@ -93,6 +93,8 @@ def aggregate(template, sources, output, progress=None, cancel_event=None, *, co
         return result
 
 CLASSES = {
+    "test_tolerant_inputs": ["TolerantInputTests"],
+    "test_wavg_empty": ["EmptyWeightTests"],
     "test_core": ["FileTests"], "test_avg": ["AvgFileTests"],
     "test_aliases": ["AliasFileTests"], "test_demo": ["DemoAggregationTests"],
     "test_parameter_parsing": ["ParameterFileTests"], "test_fullwidth_rules": ["FullwidthFileTests"],

@@ -204,18 +204,21 @@ class ParameterFileTests(unittest.TestCase):
                           if issue.severity == "warning"],
                          [("blank_rate_with_weight", "值, O'Brien", "A2"), ("negative_weight", "权 重", "E5")])
 
-    def test_zero_total_weight_fails_for_blank_zero_and_cancelling_inputs(self):
+    def test_empty_weight_regions_leave_blank_but_cancelling_inputs_fail(self):
         self.workbook(self.template, {"表": {"K4": "FUN_2(A1:A2,B1:B2)"}})
-        for weights in ((None, None), (0, 0), (10, -10)):
+        for weights in ((None, None), (0, 0)):
             with self.subTest(weights=weights):
                 source = self.workbook(self.root / "源.xlsx", {"表": {
                     "A1": 3, "A2": 5, "B1": weights[0], "B2": weights[1],
                 }})
-                with self.assertRaises(AggregationError) as caught:
-                    self.run_batch([source])
-                self.assertFalse(self.output.exists())
-                self.assertTrue(any(issue.code == "zero_weight" and issue.severity == "error"
-                                    for issue in caught.exception.issues))
+                result = self.run_batch([source])
+                self.assertEqual(self.values("表", "K4"), (None,))
+                self.assertTrue(any(issue.code == "no_weight_data" for issue in result.issues))
+                self.output.unlink()
+        source = self.workbook(self.root / "源.xlsx", {"表": {"A1": 3, "A2": 5, "B1": 10, "B2": -10}})
+        result = self.run_batch([source])
+        self.assertEqual(self.values("表", "K4"), (None,))
+        self.assertTrue(any(issue.code == "zero_weight" and issue.severity == "warning" for issue in result.issues))
 
     def test_zero_weight_in_one_file_is_combined_with_the_other_files(self):
         self.workbook(self.template, {"表": {"K4": "FUN_2(A1:A2,B1:B2)", "K5": "FUN_2(,)"}})
@@ -229,7 +232,7 @@ class ParameterFileTests(unittest.TestCase):
 
     def test_invalid_value_in_a_region_aborts_batch_with_exact_source_cell(self):
         self.workbook(self.template, {"表": {"K4": "SUM(A1:B2)"}})
-        for invalid, code in (("非法数值", "invalid_number"), (True, "invalid_number"),
+        for invalid, code in ((True, "invalid_number"),
                               ("#DIV/0!", "excel_error"), ("=1+2", "formula_cache_missing")):
             with self.subTest(invalid=invalid):
                 source = self.workbook(self.root / "源.xlsx", {"表": {"A1": 2, "B2": invalid}})

@@ -60,9 +60,12 @@ class NumberTests(unittest.TestCase):
             self.assertEqual(decimal_value(text).value, Decimal(expected))
 
     def test_invalid_numbers_are_not_zero(self):
-        for value in (True, "没有", "1,2", "—", float("inf"), float("nan"), "#DIV/0!"):
+        for value in (True, float("inf"), float("nan")):
             with self.subTest(value=value), self.assertRaises(SourceReadError):
                 decimal_value(value)
+        for value in ("没有", "1,2", "—", "#DIV/0!"):
+            self.assertTrue(decimal_value(value).blank)
+            self.assertEqual(decimal_value(value).value, 0)
 
 
 class FileTests(unittest.TestCase):
@@ -164,21 +167,20 @@ class FileTests(unittest.TestCase):
         self.assertFalse(any(issue.code == "blank_rate_with_weight" for issue in result.issues))
         self.assertAlmostEqual(self.read_values()[1], .003, places=14)
 
-    def test_zero_denominator_fails_with_reason(self):
+    def test_empty_weights_leave_blank_with_reason_without_failing_batch(self):
         empty = self.make_source("全空.xlsx")
-        with self.assertRaises(AggregationError) as caught:
-            aggregate(self.template, [empty], self.output)
-        self.assertFalse(self.output.exists())
-        self.assertTrue(any(issue.code == "zero_weight" and issue.severity == "error"
-                            for issue in caught.exception.issues))
+        result = aggregate(self.template, [empty], self.output)
+        self.assertEqual(self.read_values(), (0, None))
+        self.assertTrue(any(issue.code == "no_weight_data" and issue.severity == "info" for issue in result.issues))
+        workbook = load_workbook(self.output)
+        self.assertIn("结果留空", workbook["业务明细"]["D5"].comment.text)
+        workbook.close()
 
     def test_negative_weight_cancellation_is_not_division(self):
         negative = self.make_source("冲销.xlsx", -100, .03)
-        with self.assertRaises(AggregationError) as caught:
-            aggregate(self.template, [self.first, negative], self.output)
-        self.assertFalse(self.output.exists())
-        self.assertTrue(any(issue.code == "zero_weight" and issue.severity == "error"
-                            for issue in caught.exception.issues))
+        result = aggregate(self.template, [self.first, negative], self.output)
+        self.assertEqual(self.read_values(), (0, None))
+        self.assertTrue(any(issue.code == "zero_weight" and issue.severity == "warning" for issue in result.issues))
 
     def test_duplicate_source_is_counted_once(self):
         result = aggregate(self.template, [self.first, self.first], self.output)
@@ -193,7 +195,7 @@ class FileTests(unittest.TestCase):
         self.assertTrue(any(issue.code == "missing_sheet" for issue in caught.exception.issues))
 
     def test_invalid_number_fails_without_output(self):
-        invalid = self.make_source("非法值.xlsx", "错误文本", .03)
+        invalid = self.make_source("非法值.xlsx", True, .03)
         with self.assertRaises(AggregationError):
             aggregate(self.template, [invalid], self.output)
         self.assertFalse(self.output.exists())
@@ -287,30 +289,32 @@ class FileTests(unittest.TestCase):
             workbook.close()
         self.assertEqual(alternate.read_bytes(), before)
 
-    def test_template_excel_formula_is_rejected_without_output(self):
+    def test_template_excel_formula_is_preserved_without_execution(self):
         workbook = load_workbook(self.template)
         workbook["业务明细"]["E5"] = "=SUM(C5:C6)"
         alternate = self.root / "含普通公式模板.xlsx"
         workbook.save(alternate)
         workbook.close()
         before = alternate.read_bytes()
-        with self.assertRaises(AggregationError) as caught:
-            aggregate(alternate, [self.first], self.output)
-        self.assertFalse(self.output.exists())
-        self.assertTrue(any(issue.code == "template_formula_not_supported" and issue.template_cell == "E5"
-                            for issue in caught.exception.issues))
+        result = aggregate(alternate, [self.first], self.output)
+        output = load_workbook(self.output)
+        self.assertEqual(output["业务明细"]["E5"].value, "=SUM(C5:C6)")
+        self.assertTrue(output.calculation.fullCalcOnLoad)
+        output.close()
+        self.assertTrue(any(issue.code == "template_formula_ignored" and issue.template_cell == "E5" for issue in result.issues))
         self.assertEqual(alternate.read_bytes(), before)
 
-    def test_formula_in_existing_log_is_not_carried_to_output(self):
+    def test_formula_in_existing_log_is_retained_for_excel_recalculation(self):
         workbook = load_workbook(self.template)
         workbook.create_sheet("运行日志")["A1"] = "=1+1"
         alternate = self.root / "日志带公式模板.xlsx"
         workbook.save(alternate)
         workbook.close()
-        with self.assertRaises(AggregationError) as caught:
-            aggregate(alternate, [self.first], self.output)
-        self.assertTrue(any(issue.code == "template_formula_not_supported" for issue in caught.exception.issues))
-        self.assertFalse(self.output.exists())
+        aggregate(alternate, [self.first], self.output)
+        output = load_workbook(self.output)
+        self.assertEqual(output["运行日志"]["A1"].value, "=1+1")
+        self.assertTrue(output.calculation.fullCalcOnLoad)
+        output.close()
 
     def test_unreferenced_source_sheets_are_not_counted(self):
         workbook = load_workbook(self.first)

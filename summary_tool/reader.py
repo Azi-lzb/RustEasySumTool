@@ -32,6 +32,7 @@ class SourceReadError(ValueError):
 class NumberValue:
     value: Decimal
     blank: bool
+    coerced_text: str | None = None
 
 
 def decimal_value(value: object) -> NumberValue:
@@ -47,7 +48,7 @@ def decimal_value(value: object) -> NumberValue:
         if percent:
             text = text[:-1].strip()
         if _NUMBER.fullmatch(text) is None:
-            raise SourceReadError(f"无法将“{value[:100]}”解析成数字；非空文字不能按 0 处理。")
+            return NumberValue(Decimal(0), True, value)
         try:
             number = Decimal(text.replace(",", ""))
         except InvalidOperation as exc:

@@ -262,7 +262,7 @@ class AvgFileTests(unittest.TestCase):
     def test_equals_avg_in_template_fails_without_output(self):
         self.make_template({"C5": "=AVG(A5)"})
         source = self.make_source("正常.xlsx", 100)
-        self.assert_batch_fails([source], code="template_formula_not_supported")
+        self.assert_batch_fails([source])  # the template has no tool instructions after skipping its formula
 
     def test_missing_sheet_rejects_entire_batch(self):
         good = self.make_source("正常.xlsx", 100)
@@ -275,7 +275,7 @@ class AvgFileTests(unittest.TestCase):
 
     def test_nonnumeric_source_rejects_entire_batch(self):
         good = self.make_source("正常.xlsx", 100)
-        for index, value in enumerate(("不是数字", True)):
+        for index, value in enumerate((True,)):
             with self.subTest(value=value):
                 invalid = self.make_source(f"非数值{index}.xlsx", value)
                 self.assert_batch_fails([good, invalid], code="invalid_number")

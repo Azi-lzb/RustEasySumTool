@@ -73,6 +73,9 @@ fn failed_cli_prints_errors_without_warning_dump() {
     workbook(&template, true, false);
     workbook(&first, false, false);
     workbook(&second, false, true);
+    let mut bad = umya_spreadsheet::reader::xlsx::read(&second).unwrap();
+    bad.sheet_mut(0).unwrap().set_name("缺少需要的工作表");
+    umya_spreadsheet::writer::xlsx::write(&bad, &second).unwrap();
     let completed = Command::new(env!("CARGO_BIN_EXE_excel-summary-rust"))
         .arg("--template")
         .arg(&template)
@@ -89,7 +92,9 @@ fn failed_cli_prints_errors_without_warning_dump() {
         String::from_utf8_lossy(&completed.stdout),
         String::from_utf8_lossy(&completed.stderr)
     );
-    assert!(terminal.contains("zero_weight"));
+    assert!(terminal.contains("missing_sheet"));
+    assert!(terminal.contains("second.xlsx"));
+    assert!(terminal.contains("业务明细!A7"));
     assert!(!terminal.contains("利率空白"));
     assert!(!terminal.contains("负权重"));
     assert!(!terminal.contains("blank_rate_with_weight"));

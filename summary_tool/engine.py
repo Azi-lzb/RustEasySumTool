@@ -75,11 +75,6 @@ def _read_rules(workbook, bindings=None) -> list[TemplateRule]:
             if isinstance(cell, MergedCell):
                 continue
             if cell.data_type == "f":
-                issues.append(Issue(
-                    "error", "template_formula_not_supported",
-                    f"模板含带等号的普通 Excel 公式“{cell.value}”。请使用不带等号的工具指令或 FUN_编号 别名。",
-                    template_sheet=sheet.title, template_cell=cell.coordinate,
-                ))
                 continue
             if cell.data_type == "e":
                 issues.append(Issue("error", "template_excel_error", f"模板含有 Excel 错误值：{cell.value}",
@@ -194,6 +189,9 @@ def aggregate(template_path, source_paths, output_path, progress=None, cancel_ev
         raise AggregationError(f"模板打开失败：{exc}") from exc
     try:
         rules = _read_rules(workbook, configuration.bindings)
+        formula_cells = [cell for sheet in workbook for cell in sheet._cells.values() if cell.data_type == "f"]
+        issues.extend(Issue("info", "template_formula_ignored", "模板中的普通Excel公式已保留，不作为工具指令执行；打开结果后由Excel重算。",
+                            template_sheet=cell.parent.title, template_cell=cell.coordinate) for cell in formula_cells)
         template_sheet_count = sum(sheet.title != RUN_LOG_SHEET for sheet in workbook.worksheets)
         # 仅取数缓存去重；规则中的参数及各区域边界、重复项始终保留。
         references = list(dict.fromkeys(
@@ -217,6 +215,7 @@ def aggregate(template_path, source_paths, output_path, progress=None, cancel_ev
             for index, source in enumerate(sources):
                 _cancelled(cancel_event)
                 seen_errors = set()
+                seen_text = set()
                 try:
                     source_states[source] = _fingerprint(source)
                     with SourceWorkbook(source, references) as reader:
@@ -226,6 +225,13 @@ def aggregate(template_path, source_paths, output_path, progress=None, cancel_ev
                                 for reference_row in definition.reference_rows(rule.references):
                                     _cancelled(cancel_event)
                                     values = [reader.get(reference) for reference in reference_row]
+                                    for reference, number in zip(reference_row, values):
+                                        original_text = getattr(number, "coerced_text", None)
+                                        key = (reference.sheet.casefold(), reference.coordinate)
+                                        if original_text is not None and key not in seen_text:
+                                            seen_text.add(key)
+                                            issues.append(Issue("warning", "text_as_zero", f"非数值文字按空白0处理，COUNT不计数、MAX/MIN忽略。原值：{original_text[:100]}",
+                                                                str(source), reference.sheet, reference.coordinate, rule.sheet, rule.coordinate))
                                     for notice in calculator.add(values):
                                         issues.append(_notice_issue(notice, rule, source, reference_row))
                             except SourceReadError as exc:
@@ -252,13 +258,13 @@ def aggregate(template_path, source_paths, output_path, progress=None, cancel_ev
                 for notice in calculated.notices:
                     issues.append(_notice_issue(notice, rule))
                 value = calculated.value
-                if not value.is_finite() or abs(value) > Decimal("1.7976931348623157e308"):
+                if not calculated.is_blank and (not value.is_finite() or abs(value) > Decimal("1.7976931348623157e308")):
                     raise AggregationError("计算结果超出 Excel 数值范围。", [Issue(
                         "error", "numeric_range", "结果不是可写入 Excel 的有限数值。",
                         template_sheet=rule.sheet, template_cell=rule.coordinate,
                     )])
                 cell = workbook[rule.sheet][rule.coordinate]
-                cell.value = value
+                cell.value = None if calculated.is_blank else value
                 issues.extend(append_result_provenance(cell, rule, calculated, sources))
             errors = [issue for issue in issues if issue.severity == "error"]
             if errors:
@@ -278,7 +284,7 @@ def aggregate(template_path, source_paths, output_path, progress=None, cancel_ev
             function_bindings=used_bindings, config_path=configuration.path,
         )
         append_run_log(workbook, template, sources, run_time, result)
-        workbook.calculation = CalcProperties(calcMode="auto", fullCalcOnLoad=False, forceFullCalc=False)
+        workbook.calculation = CalcProperties(calcMode="auto", fullCalcOnLoad=bool(formula_cells), forceFullCalc=bool(formula_cells))
         if _fingerprint(template) != template_fingerprint:
             raise AggregationError("汇总期间模板发生变化，请保存好模板后重新运行。")
         for source, fingerprint in source_states.items():

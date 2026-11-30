@@ -47,22 +47,11 @@ def _brief(value) -> str:
 
 
 def print_failure(exc: BaseException) -> None:
-    """模板静态错误一次列全，其余失败保留简短摘要。"""
+    """失败时集中列出所有错误位置，普通提醒保留在运行日志。"""
     print(f"汇总失败：{_brief(exc) or type(exc).__name__}")
-    issues = iter(getattr(exc, "issues", ()))
-    first_error = next(
-        (issue for issue in issues if issue.severity == "error"),
-        None,
-    )
-    static_codes = {"invalid_rule", "template_formula_not_supported", "template_excel_error"}
-    if first_error is not None and getattr(first_error, "code", "") in static_codes:
-        print(first_error.describe())
-        for issue in issues:
-            if issue.severity == "error" and issue.code in static_codes:
-                print(issue.describe())
-        return
-    if first_error is not None:
-        print(f"首个错误位置：{_brief(first_error.describe())}")
+    for issue in getattr(exc, "issues", ()):
+        if issue.severity == "error":
+            print(issue.describe())
 
 
 class SummaryMenu:

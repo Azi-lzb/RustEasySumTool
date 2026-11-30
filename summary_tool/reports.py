@@ -61,7 +61,7 @@ def append_run_log(workbook, template, sources, run_time, result):
             f"输出模板页 {result.template_sheet_count} 张；{counts}。"
         )],
         [stamp, "信息", "计算耗时", "", f"{result.duration_seconds:.3f} 秒（不含结果保存）"],
-        [stamp, "信息", "计算约定", "", "SUM/AVG/WAVG/SUMPRODUCT/RATIO空白按0；AVG分母为有效源文件总数；空白利率的权重仍进入加权分母；WAVG区域按位置配对且总权重为0报错；SUMPRODUCT先逐文件相乘再求和；RATIO为分子合计除以分母合计，分母合计0报错；MAX/MIN忽略空白、真实0有效，全空0不代表真实极值；COUNT空白不计、真实0计数；输出仅为结果值。"],
+        [stamp, "信息", "计算约定", "", "非数值文字视为空白，SUM/AVG/WAVG/SUMPRODUCT/RATIO按0计算，COUNT不计数、MAX/MIN忽略；AVG分母为有效源文件总数；空白利率的权重仍进入加权分母；WAVG权重合计0（含正负抵消）时留空并加批注；SUMPRODUCT先逐文件相乘再求和；RATIO为分子合计除以分母合计，0/0留空并加批注，非0/0报错；真实0有效，全空极值0不代表真实极值；模板普通Excel公式保留并由Excel重算；来源错误值或公式无缓存时CLI列出错误位置。"],
     ]
     for name, target in sorted(bindings.items()):
         rows.append([stamp, "信息", "本批函数绑定", name,

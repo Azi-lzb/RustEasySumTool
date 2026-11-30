@@ -106,10 +106,11 @@ class CalculatorTests(unittest.TestCase):
                 self.assertEqual(empty.add((_number(blank=blank), _number(blank=blank))), ())
                 result = empty.finish(1)
                 self.assertEqual(result.value, Decimal(0))
+                self.assertTrue(result.is_blank)
                 self.assertEqual(len(result.notices), 1)
                 notice = result.notices[0]
                 self.assertIsInstance(notice, CalculationNotice)
-                self.assertEqual((notice.severity, notice.code), ("error", "zero_weight"))
+                self.assertEqual((notice.severity, notice.code), ("info", "no_weight_data"))
                 self.assertIsNone(notice.parameter_index)
                 self.assertTrue(notice.message)
 
@@ -141,7 +142,7 @@ class CalculatorTests(unittest.TestCase):
         self.assertEqual(calculator.add((_number("0.03"), _number(100))), ())
         self.assertEqual(calculator.finish(2), FunctionResult(Decimal("0.0375")))
 
-    def test_cancelled_weights_return_a_result_level_error(self):
+    def test_cancelled_weights_return_a_blank_result_and_warning(self):
         calculator = self.calculator("WAVG")
         self.assertEqual(calculator.add((_number("0.03"), _number(100))), ())
         notices = calculator.add((_number("0.05"), _number(-100)))
@@ -150,10 +151,11 @@ class CalculatorTests(unittest.TestCase):
             [("negative_weight", 1)],
         )
         result = calculator.finish(2)
+        self.assertTrue(result.is_blank)
         self.assertEqual(result.value, Decimal(0))
         self.assertEqual(len(result.notices), 1)
         notice = result.notices[0]
-        self.assertEqual((notice.severity, notice.code), ("error", "zero_weight"))
+        self.assertEqual((notice.severity, notice.code), ("warning", "zero_weight"))
         self.assertIsNone(notice.parameter_index)
 
 
