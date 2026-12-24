@@ -1,6 +1,6 @@
 use crate::{
     configuration::load_configuration,
-    functions::{Calculator, FunctionRegistry, Notice},
+    functions::{Calculator, FunctionRegistry, FunctionSpec, Notice},
     model::*,
     numbers::excel_number,
     package::*,
@@ -11,14 +11,27 @@ use crate::{
 };
 use chrono::Local;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
     time::{Instant, SystemTime},
 };
 
 #[derive(Clone, Default)]
 pub struct Aggregator {
     pub registry: FunctionRegistry,
+    /// Number of source-reading worker threads. `0` selects an automatic
+    /// value capped at sixteen; `1` forces the original sequential path.
+    pub threads: usize,
+}
+impl Aggregator {
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads;
+        self
+    }
 }
 pub fn default_output_path(template: &Path, directory: &Path) -> PathBuf {
     directory.join(format!(
@@ -48,8 +61,34 @@ fn absolute(path: &Path) -> Result<PathBuf> {
     }
 }
 fn same(left: &Path, right: &Path) -> bool {
-    path_identity(left) == path_identity(right)
-        || same_file::is_same_file(left, right).unwrap_or(false)
+    if path_identity(left) == path_identity(right) {
+        return true;
+    }
+    // `same_file` may report a false positive on filesystems whose truncated
+    // file index collides. Distinct files almost never share both exact size
+    // and modification time; hard links always do.
+    let (Ok(left_meta), Ok(right_meta)) = (std::fs::metadata(left), std::fs::metadata(right))
+    else {
+        return false;
+    };
+    if left_meta.len() != right_meta.len() {
+        return false;
+    }
+    let (Ok(left_modified), Ok(right_modified)) = (left_meta.modified(), right_meta.modified())
+    else {
+        return false;
+    };
+    left_modified == right_modified && same_file::is_same_file(left, right).unwrap_or(false)
+}
+
+/// Physical identity used to de-duplicate aliases (including hard links) in
+/// O(1) expected time per selected file instead of opening every earlier file.
+type PhysicalKey = (same_file::Handle, u64, SystemTime);
+fn physical_key(path: &Path) -> Option<PhysicalKey> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
+    let handle = same_file::Handle::from_path(path).ok()?;
+    Some((handle, metadata.len(), modified))
 }
 fn path_identity(path: &Path) -> String {
     if cfg!(windows) {
@@ -184,6 +223,163 @@ fn error_count(issues: &[Issue]) -> usize {
         .filter(|issue| issue.severity == Severity::Error)
         .count()
 }
+
+struct SourceReport {
+    index: usize,
+    issues: Vec<Issue>,
+    state: Option<(u64, SystemTime)>,
+    sheet_count: usize,
+    cancelled: bool,
+}
+
+struct WorkerOutcome {
+    calculators: Vec<Box<dyn Calculator>>,
+    reports: Vec<SourceReport>,
+    cancelled: bool,
+}
+
+/// Read one source workbook into a caller-owned set of partial calculators.
+/// The function is shared by the sequential path and by each worker thread.
+fn inspect_source(
+    index: usize,
+    source: &Path,
+    rules: &[TemplateRule],
+    definitions: &[&FunctionSpec],
+    calculators: &mut [Box<dyn Calculator>],
+    cancel: Option<&AtomicBool>,
+) -> SourceReport {
+    let mut report = SourceReport {
+        index,
+        issues: Vec::new(),
+        state: None,
+        sheet_count: 0,
+        cancelled: false,
+    };
+    let mut seen_errors = BTreeSet::new();
+    let mut seen_text = BTreeSet::new();
+    let read = (|| -> Result<()> {
+        ensure_not_cancelled(cancel)?;
+        let state = fingerprint(source)?;
+        report.state = Some(state);
+        let mut reader = SourceWorkbook::open(source)?;
+        for ((rule, specification), calculator) in
+            rules.iter().zip(definitions).zip(calculators.iter_mut())
+        {
+            ensure_not_cancelled(cancel)?;
+            calculator.begin_source(index);
+            let mut consume = |references: Vec<Reference>| -> Result<bool> {
+                ensure_not_cancelled(cancel)?;
+                let values = references
+                    .iter()
+                    .map(|reference| reader.get(reference))
+                    .collect::<std::result::Result<Vec<_>, _>>();
+                match values {
+                    Ok(values) => {
+                        for (reference, number) in references.iter().zip(&values) {
+                            if let Some(text) = &number.coerced_text
+                                && seen_text
+                                    .insert((fold(&reference.sheet), reference.coordinate.clone()))
+                            {
+                                let mut issue = Issue::new(
+                                    Severity::Warning,
+                                    "text_as_zero",
+                                    format!(
+                                        "非数值文字按空白0处理，COUNT不计数、MAX/MIN忽略。原值：{}",
+                                        text.chars().take(100).collect::<String>()
+                                    ),
+                                )
+                                .at_template(&rule.sheet, &rule.coordinate);
+                                issue.source_file = source.display().to_string();
+                                issue.source_sheet = reference.sheet.clone();
+                                issue.source_cell = reference.coordinate.clone();
+                                report.issues.push(issue);
+                            }
+                        }
+                        for notice in calculator.add(&values) {
+                            report.issues.push(notice_issue(
+                                notice,
+                                rule,
+                                Some(source),
+                                &references,
+                            )?);
+                        }
+                        Ok(true)
+                    }
+                    Err(error) => {
+                        if seen_errors.insert((
+                            error.code.clone(),
+                            fold(&error.sheet),
+                            error.cell.clone(),
+                        )) {
+                            let mut issue = Issue::new(Severity::Error, &error.code, error.message)
+                                .at_template(&rule.sheet, &rule.coordinate);
+                            issue.source_file = source.display().to_string();
+                            issue.source_sheet = error.sheet;
+                            issue.source_cell = error.cell;
+                            report.issues.push(issue);
+                        }
+                        Ok(false)
+                    }
+                }
+            };
+            if specification.variadic {
+                'parameters: for reference in &rule.references {
+                    for cell in reference.cells() {
+                        if !consume(vec![cell])? {
+                            break 'parameters;
+                        }
+                    }
+                }
+            } else {
+                let mut iterators = rule
+                    .references
+                    .iter()
+                    .map(Reference::cells)
+                    .collect::<Vec<_>>();
+                loop {
+                    let row = iterators
+                        .iter_mut()
+                        .map(Iterator::next)
+                        .collect::<Option<Vec<_>>>();
+                    let Some(row) = row else {
+                        break;
+                    };
+                    if !consume(row)? {
+                        break;
+                    }
+                }
+            }
+        }
+        report.sheet_count = reader.read_sheet_count();
+        drop(reader);
+        if fingerprint(source)? != state {
+            report.issues.push(Issue::new(
+                Severity::Error,
+                "source_changed",
+                "读取期间源文件发生变化，请关闭编辑后重试。",
+            ));
+            if let Some(issue) = report.issues.last_mut() {
+                issue.source_file = source.display().to_string();
+            }
+        }
+        Ok(())
+    })();
+    match read {
+        Ok(()) => {}
+        Err(error) if error.cancelled => report.cancelled = true,
+        Err(error) => {
+            let mut issue = Issue::new(
+                Severity::Error,
+                "open_failed",
+                format!("源文件处理失败：{error}"),
+            );
+            issue.source_file = source.display().to_string();
+            report.issues.push(issue);
+        }
+    }
+    report
+}
+
 impl Aggregator {
     pub fn aggregate(
         &self,
@@ -214,20 +410,10 @@ impl Aggregator {
             return Err(failure("输出目录不是一个文件夹。"));
         }
         let mut sources: Vec<PathBuf> = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut known_paths: HashMap<String, PathBuf> = HashMap::new();
+        let mut known_files: HashMap<PhysicalKey, PathBuf> = HashMap::new();
         for candidate in &request.source_paths {
             let path = absolute(candidate)?;
-            let identity = path_identity(&path);
-            if !seen.insert(identity) || sources.iter().any(|existing| same(existing, &path)) {
-                let mut issue = Issue::new(
-                    Severity::Info,
-                    "duplicate_source",
-                    "重复选择的同一源文件已去重，只计算一次。",
-                );
-                issue.source_file = path.display().to_string();
-                issues.push(issue);
-                continue;
-            }
             if same(&path, &template) {
                 return Err(failure("模板不能同时作为待汇总源文件。"));
             }
@@ -248,6 +434,33 @@ impl Aggregator {
                     "源文件不存在或不是.xlsx：{}",
                     path.display()
                 )));
+            }
+            let identity = path_identity(&path);
+            let physical = physical_key(&path);
+            // Detect duplicates for a visible warning, but keep every valid
+            // selection: no source is removed automatically by default.
+            let existing = physical
+                .as_ref()
+                .and_then(|key| known_files.get(key).cloned())
+                .or_else(|| {
+                    physical
+                        .is_none()
+                        .then(|| known_paths.get(&identity).cloned())
+                        .flatten()
+                });
+            if let Some(existing) = existing {
+                let message = format!(
+                    "检测到重复来源（与已选文件为同一物理文件）；默认未自动去重，本次仍参与计算，请核对后自行移除。已存在：{}。",
+                    existing.display()
+                );
+                let mut issue = Issue::new(Severity::Warning, "duplicate_source", message);
+                issue.source_file = path.display().to_string();
+                issues.push(issue);
+            } else {
+                known_paths.insert(identity, path.clone());
+                if let Some(key) = physical {
+                    known_files.insert(key, path.clone());
+                }
             }
             sources.push(path);
         }
@@ -291,139 +504,189 @@ impl Aggregator {
             definitions.iter().map(|spec| (spec.factory)()).collect();
         let mut source_states = BTreeMap::new();
         let mut source_sheet_count = 0;
+        let all_mergeable = definitions.iter().all(|spec| spec.mergeable);
+        let automatic_threads = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .clamp(1, 16);
+        let requested_threads = if self.threads == 0 {
+            automatic_threads
+        } else {
+            self.threads.max(1)
+        };
+        let worker_count = if all_mergeable {
+            requested_threads.min(sources.len()).max(1)
+        } else {
+            1
+        };
+        let duplicate_warnings = issues
+            .iter()
+            .filter(|issue| issue.code == "duplicate_source")
+            .count();
+        let duplicate_note = if duplicate_warnings > 0 {
+            format!(
+                "注意：检测到{duplicate_warnings}份重复来源，默认未去重，仍全部参与计算，请核对后自行移除。"
+            )
+        } else {
+            String::new()
+        };
         control.report(
             0,
             sources.len() + 1,
             &format!(
-                "已识别{}个汇总指令，开始读取{}份源文件。",
+                "已识别{}个汇总指令，开始读取{}份源文件（{}个工作线程）。{duplicate_note}",
                 rules.len(),
-                sources.len()
+                sources.len(),
+                worker_count
             ),
         );
-        for (index, source) in sources.iter().enumerate() {
-            control.check()?;
-            let mut seen_errors = BTreeSet::new();
-            let mut seen_text = BTreeSet::new();
-            let read = (|| -> Result<()> {
-                source_states.insert(source.clone(), fingerprint(source)?);
-                let mut reader = SourceWorkbook::open(source)?;
-                for ((rule, specification), calculator) in
-                    rules.iter().zip(&definitions).zip(&mut calculators)
-                {
-                    control.check()?;
-                    let mut consume = |references: Vec<Reference>| -> Result<bool> {
-                        control.check()?;
-                        let values = references
+        if worker_count == 1 {
+            for (index, source) in sources.iter().enumerate() {
+                let report = inspect_source(
+                    index,
+                    source,
+                    &rules,
+                    &definitions,
+                    &mut calculators,
+                    control.cancel,
+                );
+                control.check()?;
+                issues.extend(report.issues);
+                if let Some(state) = report.state {
+                    source_states.insert(source.clone(), state);
+                }
+                source_sheet_count += report.sheet_count;
+                control.report(
+                    index + 1,
+                    sources.len() + 1,
+                    &format!(
+                        "已检查 {}（{}/{}）。",
+                        source.file_name().unwrap_or_default().to_string_lossy(),
+                        index + 1,
+                        sources.len()
+                    ),
+                );
+            }
+        } else {
+            let next = AtomicUsize::new(0);
+            let definition_slice: &[&FunctionSpec] = definitions.as_slice();
+            let rule_slice: &[TemplateRule] = rules.as_slice();
+            let source_slice: &[PathBuf] = sources.as_slice();
+            let (sender, receiver) = mpsc::channel::<(usize, String)>();
+            let mut outcomes: Vec<WorkerOutcome> = Vec::with_capacity(worker_count);
+            let mut worker_panicked = false;
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(worker_count);
+                for _ in 0..worker_count {
+                    let sender = sender.clone();
+                    let next = &next;
+                    let cancel = control.cancel;
+                    handles.push(scope.spawn(move || -> WorkerOutcome {
+                        let mut local: Vec<Box<dyn Calculator>> = definition_slice
                             .iter()
-                            .map(|reference| reader.get(reference))
-                            .collect::<std::result::Result<Vec<_>, _>>();
-                        match values {
-                            Ok(values) => {
-                                for (reference, number) in references.iter().zip(&values) {
-                                    if let Some(text) = &number.coerced_text
-                                        && seen_text.insert((
-                                            fold(&reference.sheet),
-                                            reference.coordinate.clone(),
-                                        ))
-                                    {
-                                        let mut issue = Issue::new(Severity::Warning, "text_as_zero", format!("非数值文字按空白0处理，COUNT不计数、MAX/MIN忽略。原值：{}", text.chars().take(100).collect::<String>()))
-                                                .at_template(&rule.sheet, &rule.coordinate);
-                                        issue.source_file = source.display().to_string();
-                                        issue.source_sheet = reference.sheet.clone();
-                                        issue.source_cell = reference.coordinate.clone();
-                                        issues.push(issue);
-                                    }
-                                }
-                                for notice in calculator.add(&values) {
-                                    issues.push(notice_issue(
-                                        notice,
-                                        rule,
-                                        Some(source),
-                                        &references,
-                                    )?);
-                                }
-                                Ok(true)
-                            }
-                            Err(error) => {
-                                if seen_errors.insert((
-                                    error.code.clone(),
-                                    fold(&error.sheet),
-                                    error.cell.clone(),
-                                )) {
-                                    let mut issue =
-                                        Issue::new(Severity::Error, &error.code, error.message)
-                                            .at_template(&rule.sheet, &rule.coordinate);
-                                    issue.source_file = source.display().to_string();
-                                    issue.source_sheet = error.sheet;
-                                    issue.source_cell = error.cell;
-                                    issues.push(issue);
-                                }
-                                Ok(false)
-                            }
-                        }
-                    };
-                    if specification.variadic {
-                        'parameters: for reference in &rule.references {
-                            for cell in reference.cells() {
-                                if !consume(vec![cell])? {
-                                    break 'parameters;
-                                }
-                            }
-                        }
-                    } else {
-                        let mut iterators = rule
-                            .references
-                            .iter()
-                            .map(Reference::cells)
-                            .collect::<Vec<_>>();
+                            .map(|spec| (spec.factory)())
+                            .collect();
+                        let mut reports = Vec::new();
+                        let mut cancelled = false;
                         loop {
-                            let row = iterators
-                                .iter_mut()
-                                .map(Iterator::next)
-                                .collect::<Option<Vec<_>>>();
-                            let Some(row) = row else {
-                                break;
-                            };
-                            if !consume(row)? {
+                            if ensure_not_cancelled(cancel).is_err() {
+                                cancelled = true;
                                 break;
                             }
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            if index >= source_slice.len() {
+                                break;
+                            }
+                            let report = inspect_source(
+                                index,
+                                &source_slice[index],
+                                rule_slice,
+                                definition_slice,
+                                &mut local,
+                                cancel,
+                            );
+                            if report.cancelled {
+                                cancelled = true;
+                                reports.push(report);
+                                break;
+                            }
+                            let name = source_slice[index]
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned();
+                            let _ = sender.send((index, name));
+                            reports.push(report);
                         }
+                        WorkerOutcome {
+                            calculators: local,
+                            reports,
+                            cancelled,
+                        }
+                    }));
+                }
+                drop(sender);
+                let mut completed = 0usize;
+                while let Ok((_index, name)) = receiver.recv() {
+                    completed += 1;
+                    control.report(
+                        completed,
+                        source_slice.len() + 1,
+                        &format!("已检查 {}（{}/{}）。", name, completed, source_slice.len()),
+                    );
+                }
+                for handle in handles {
+                    match handle.join() {
+                        Ok(outcome) => outcomes.push(outcome),
+                        Err(_) => worker_panicked = true,
                     }
                 }
-                source_sheet_count += reader.read_sheet_count();
-                if fingerprint(source)? != source_states[source] {
-                    let mut issue = Issue::new(
-                        Severity::Error,
-                        "source_changed",
-                        "读取期间源文件发生变化，请关闭编辑后重试。",
-                    );
-                    issue.source_file = source.display().to_string();
-                    issues.push(issue);
-                }
-                Ok(())
-            })();
-            if let Err(error) = read {
-                if error.cancelled {
-                    return Err(error);
-                }
-                let mut issue = Issue::new(
-                    Severity::Error,
-                    "open_failed",
-                    format!("源文件处理失败：{error}"),
-                );
-                issue.source_file = source.display().to_string();
-                issues.push(issue);
+            });
+            if worker_panicked {
+                return Err(failure("并行读取工作线程异常终止，未生成汇总结果。"));
             }
-            control.report(
-                index + 1,
-                sources.len() + 1,
-                &format!(
-                    "已检查{}（{}/{}）。",
-                    source.file_name().unwrap_or_default().to_string_lossy(),
-                    index + 1,
-                    sources.len()
-                ),
-            );
+            if outcomes.iter().any(|outcome| outcome.cancelled) {
+                return Err(AggregationError {
+                    message: "已取消汇总，没有发布结果文件。".into(),
+                    issues: Vec::new(),
+                    cancelled: true,
+                });
+            }
+            control.check()?;
+            let mut merged: Option<Vec<Box<dyn Calculator>>> = None;
+            let mut reports_by_index = BTreeMap::new();
+            for outcome in outcomes {
+                let WorkerOutcome {
+                    calculators: partial,
+                    reports,
+                    ..
+                } = outcome;
+                for report in reports {
+                    reports_by_index.insert(report.index, report);
+                }
+                if let Some(base) = merged.as_mut() {
+                    for ((calculator, partial), definition) in
+                        base.iter_mut().zip(&partial).zip(&definitions)
+                    {
+                        if !calculator.merge_from(partial.as_ref()) {
+                            return Err(failure(format!(
+                                "内部错误：算法 {} 不支持并行合并。",
+                                definition.name
+                            )));
+                        }
+                    }
+                } else {
+                    merged = Some(partial);
+                }
+            }
+            calculators = merged.ok_or_else(|| failure("内部错误：并行读取未返回计算结果。"))?;
+            for (index, report) in reports_by_index {
+                issues.extend(report.issues);
+                if let Some(state) = report.state {
+                    source_states.insert(sources[index].clone(), state);
+                }
+                source_sheet_count += report.sheet_count;
+            }
         }
         if error_count(&issues) > 0 {
             return Err(AggregationError::with_issues(
@@ -486,6 +749,7 @@ impl Aggregator {
         }
         let mut result = AggregationResult {
             output_path: output.clone(),
+            selected_source_count: request.source_paths.len(),
             source_count: sources.len(),
             source_sheet_count,
             template_sheet_count,

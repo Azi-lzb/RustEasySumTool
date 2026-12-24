@@ -87,6 +87,9 @@ pub struct AggregationRequest {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AggregationResult {
     pub output_path: PathBuf,
+    /// Number of source paths supplied by the caller, before lock-file or
+    /// duplicate filtering. `source_count` is the number actually aggregated.
+    pub selected_source_count: usize,
     pub source_count: usize,
     pub source_sheet_count: usize,
     pub template_sheet_count: usize,
@@ -112,6 +115,17 @@ impl AggregationResult {
 
 pub type ProgressCallback<'a> = &'a dyn Fn(usize, usize, &str);
 
+pub(crate) fn ensure_not_cancelled(cancel: Option<&AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(AggregationError {
+            message: "已取消汇总，没有发布结果文件。".into(),
+            issues: Vec::new(),
+            cancelled: true,
+        });
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct RunControl<'a> {
     pub cancel: Option<&'a AtomicBool>,
@@ -120,14 +134,7 @@ pub struct RunControl<'a> {
 
 impl RunControl<'_> {
     pub(crate) fn check(&self) -> Result<()> {
-        if self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            return Err(AggregationError {
-                message: "已取消汇总，没有发布结果文件。".into(),
-                issues: Vec::new(),
-                cancelled: true,
-            });
-        }
-        Ok(())
+        ensure_not_cancelled(self.cancel)
     }
 
     pub(crate) fn report(&self, done: usize, total: usize, message: &str) {

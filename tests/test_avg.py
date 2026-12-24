@@ -200,15 +200,19 @@ class AvgFileTests(unittest.TestCase):
         self.assertEqual(result.source_count, 3)
         self.assertEqual(result.avg_rule_count, 1)
 
-    def test_duplicate_paths_do_not_inflate_denominator(self):
+    def test_duplicate_paths_warn_and_remain_in_denominator_by_default(self):
         first = self.make_source("甲.xlsx", 100)
         second = self.make_source("乙.xlsx", 900)
         result = self.aggregate_average(
-            [first, second, first, str(first.resolve())], 500, source_count=2,
+            [first, second, first, str(first.resolve())], 300, source_count=4,
         )
-        self.assertEqual(sum(issue.code == "duplicate_source" for issue in result.issues), 2)
+        self.assertEqual(result.selected_source_count, 4)
+        duplicates = [issue for issue in result.issues if issue.code == "duplicate_source"]
+        self.assertEqual(len(duplicates), 2)
+        self.assertTrue(all(issue.severity == "warning" for issue in duplicates))
+        self.assertFalse(any(issue.severity == "error" for issue in result.issues))
 
-    def test_hard_links_to_same_file_count_once(self):
+    def test_hard_links_are_flagged_but_counted_by_default(self):
         first = self.make_source("原文件.xlsx", 100)
         alias = self.root / "同文件硬链接.xlsx"
         try:
@@ -216,8 +220,13 @@ class AvgFileTests(unittest.TestCase):
         except (OSError, NotImplementedError) as exc:
             self.skipTest(f"当前临时目录不支持创建硬链接，无法验证同文件身份去重：{exc}")
         second = self.make_source("另一文件.xlsx", 900)
-        result = self.aggregate_average([first, alias, second], 500, source_count=2)
-        self.assertTrue(any(issue.code == "duplicate_source" for issue in result.issues))
+        result = self.aggregate_average(
+            [first, alias, second], 1100 / 3, source_count=3,
+        )
+        duplicate = next(issue for issue in result.issues if issue.code == "duplicate_source")
+        self.assertEqual(duplicate.severity, "warning")
+        self.assertIn(alias.name, duplicate.source_file)
+        self.assertIn("默认未自动去重", duplicate.message)
 
     def test_corrupt_and_nonexistent_excel_lock_files_are_excluded(self):
         first = self.make_source("甲.xlsx", 100)
@@ -240,7 +249,7 @@ class AvgFileTests(unittest.TestCase):
             with self.subTest(sources=sources):
                 self.assert_batch_fails(sources)
 
-    def test_duplicates_blanks_and_locks_use_two_or_three_effective_files(self):
+    def test_duplicates_count_toward_average_and_lock_files_do_not(self):
         first = self.make_source("有值.xlsx", 100)
         blank = self.make_source("空白.xlsx")
         third = self.make_source("第三份.xlsx", 200)
@@ -248,7 +257,7 @@ class AvgFileTests(unittest.TestCase):
         corrupt_lock.write_bytes(b"not an xlsx archive")
         missing_lock = self.root / "~$不存在.xlsx"
         base = [first, first, blank, blank, corrupt_lock, missing_lock]
-        for sources, count, expected in ((base, 2, 50), (base + [third], 3, 100)):
+        for sources, count, expected in ((base, 4, 50), (base + [third], 5, 80)):
             with self.subTest(effective_source_count=count):
                 result = self.aggregate_average(
                     sources, expected, source_count=count,
@@ -258,6 +267,9 @@ class AvgFileTests(unittest.TestCase):
                                      for issue in result.issues), 2)
                 self.assertEqual(sum(issue.code == "lock_file"
                                      for issue in result.issues), 2)
+                self.assertTrue(all(issue.severity == "warning" for issue in result.issues
+                                    if issue.code == "duplicate_source"))
+                self.assertEqual(result.warning_count, 2)
 
     def test_equals_avg_in_template_fails_without_output(self):
         self.make_template({"C5": "=AVG(A5)"})

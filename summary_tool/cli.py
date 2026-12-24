@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from pathlib import Path
+import sys
+import time
+import unicodedata
 
 from . import APP_NAME
 from .dialogs import FileDialogs
@@ -37,6 +40,99 @@ def print_result(result) -> None:
     counts = "，".join(f"{name}：{count}" for name, count in result_function_counts(result).items())
     print(f"规则：{result.rule_count} 条（{counts}）；用时 {result.duration_seconds:.2f} 秒。")
     print(f"结果已保存：{result.output_path}")
+    selected_attr = getattr(result, "selected_source_count", None)
+    if selected_attr is None:
+        # 兼容旧调用方传入的精简结果对象，原摘要保持三行。
+        return
+    selected = selected_attr or result.source_count
+    skipped = max(0, selected - result.source_count)
+    duplicate_issues = [
+        issue for issue in result.issues if getattr(issue, "code", "") == "duplicate_source"
+    ]
+    lock_issues = [
+        issue for issue in result.issues if getattr(issue, "code", "") == "lock_file"
+    ]
+    line = f"来源对账：已选择 {selected} 份，参与汇总 {result.source_count} 份"
+    if skipped:
+        line += f"，跳过 {skipped} 份（~$临时锁文件 {len(lock_issues)} 份）"
+    line += "。"
+    print(line)
+    if duplicate_issues:
+        print(
+            f"  ⚠ 检测到 {len(duplicate_issues)} 份重复来源：默认未自动去重，"
+            "重复项已全部计入本次汇总。请核对后自行移除并重新运行。"
+        )
+        for issue in duplicate_issues:
+            print(f"    重复来源：{issue.source_file}")
+            print(f"      {issue.message}")
+        print("    重复明细同时写入结果文件的“运行日志”页。")
+    if lock_issues:
+        for issue in lock_issues:
+            print(f"  已跳过（Excel 临时锁文件，未参与计算）：{issue.source_file}")
+        print("  锁文件明细同时写入结果文件的“运行日志”页。")
+
+
+def _format_span(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.0f}秒"
+    total = round(seconds)
+    return f"{total // 60}分{total % 60:02d}秒"
+
+
+def _display_width(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(character) in "WF" else 1 for character in text)
+
+
+def _clip_tail(text: str, width: int) -> str:
+    if _display_width(text) <= width:
+        return text
+    kept = []
+    remaining = max(1, width - 1)
+    for character in reversed(text):
+        size = 2 if unicodedata.east_asian_width(character) in "WF" else 1
+        if size > remaining:
+            break
+        kept.append(character)
+        remaining -= size
+    return "…" + "".join(reversed(kept))
+
+
+class ProgressReporter:
+    """在真实终端刷新同一行；重定向到日志时逐行输出。"""
+
+    def __init__(self, stream=None, *, width: int = 120):
+        self.stream = sys.stdout if stream is None else stream
+        self.tty = bool(getattr(self.stream, "isatty", lambda: False)())
+        self.width = width
+        self.started = time.monotonic()
+        self.last_width = 0
+
+    def __call__(self, done: int, total: int, message: str) -> None:
+        if not self.tty:
+            print(message, file=self.stream, flush=True)
+            return
+        if 0 < done < total:
+            elapsed = max(0.001, time.monotonic() - self.started)
+            rate = done / elapsed
+            remaining = (total - done) / rate
+            percent = done * 100 // total
+            prefix = (
+                f"读取进度 {done}/{total}（{percent}%） | 已用 {_format_span(elapsed)} | "
+                f"{rate:.1f} 份/秒 | 剩余约 {_format_span(remaining)} | "
+            )
+            detail = _clip_tail(message.replace("\r", " ").replace("\n", " "),
+                                max(8, self.width - _display_width(prefix) - 1))
+            line = prefix + detail
+            line_width = _display_width(line)
+            self.stream.write("\r" + line + " " * max(0, self.last_width - line_width))
+            self.stream.flush()
+            self.last_width = max(self.last_width, line_width)
+            return
+        if self.last_width:
+            self.stream.write("\r" + " " * self.last_width + "\r")
+            self.last_width = 0
+        self.stream.write(message + "\n")
+        self.stream.flush()
 
 
 def _brief(value) -> str:
@@ -115,11 +211,14 @@ class SummaryMenu:
         output_path = default_output_path(template, output_dir)
         if Path(output_path).exists():
             raise ValueError(f"输出文件已存在，未覆盖原文件：{output_path}")
+        progress = ProgressReporter()
         try:
             if self.config_path is None:
-                result = aggregate(template, sources, output_path)
+                result = aggregate(template, sources, output_path, progress=progress)
             else:
-                result = aggregate(template, sources, output_path, config_path=self.config_path)
+                result = aggregate(
+                    template, sources, output_path, progress=progress, config_path=self.config_path,
+                )
         except KeyboardInterrupt:
             print(f"\n汇总已中断。保存阶段仍可能已生成文件，请检查：{output_path}")
             return False

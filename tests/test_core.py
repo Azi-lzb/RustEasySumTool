@@ -182,10 +182,15 @@ class FileTests(unittest.TestCase):
         self.assertEqual(self.read_values(), (0, None))
         self.assertTrue(any(issue.code == "zero_weight" and issue.severity == "warning" for issue in result.issues))
 
-    def test_duplicate_source_is_counted_once(self):
+    def test_duplicate_source_warns_but_remains_in_the_sum_by_default(self):
         result = aggregate(self.template, [self.first, self.first], self.output)
-        self.assertEqual(result.source_count, 1)
-        self.assertEqual(self.read_values()[0], 100)
+        self.assertEqual(result.selected_source_count, 2)
+        self.assertEqual(result.source_count, 2)
+        self.assertEqual(self.read_values()[0], 200)
+        warnings = [issue for issue in result.issues if issue.code == "duplicate_source"]
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0].severity, "warning")
+        self.assertIn("默认未自动去重", warnings[0].message)
 
     def test_missing_sheet_fails_without_output(self):
         invalid = self.make_source("缺工作表.xlsx", 100, .03, "其他表")

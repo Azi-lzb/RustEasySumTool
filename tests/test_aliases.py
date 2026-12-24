@@ -339,7 +339,7 @@ class AliasFileTests(unittest.TestCase):
         self.assertTrue(any(issue.code == "negative_weight" and issue.source_cell == "A5"
                             for issue in result.issues))
 
-    def test_average_alias_file_count_includes_blanks_but_excludes_duplicates_and_locks(self):
+    def test_average_alias_counts_duplicates_and_blanks_but_excludes_locks(self):
         self.write_config({"F1_1": "AVG"})
         first = self.make_source("有值.xlsx", 100)
         blank = self.make_source("空白.xlsx")
@@ -348,7 +348,7 @@ class AliasFileTests(unittest.TestCase):
         corrupt_lock.write_bytes(b"not an xlsx archive")
         missing_lock = self.root / "~$不存在.xlsx"
         base = [first, first, blank, blank, corrupt_lock, missing_lock]
-        for sources, count, expected in ((base, 2, 50), (base + [third], 3, 100)):
+        for sources, count, expected in ((base, 4, 50), (base + [third], 5, 80)):
             with self.subTest(effective_source_count=count):
                 output = self.root / f"有效文件{count}.xlsx"
                 result = self.run_batch(sources, output=output)
@@ -361,7 +361,10 @@ class AliasFileTests(unittest.TestCase):
                                  (0, 1, 0))
                 self.assertEqual(sum(issue.code == "duplicate_source" for issue in result.issues), 2)
                 self.assertEqual(sum(issue.code == "lock_file" for issue in result.issues), 2)
-                self.assertFalse(any(issue.severity in {"warning", "error"} for issue in result.issues))
+                duplicates = [issue for issue in result.issues if issue.code == "duplicate_source"]
+                self.assertTrue(all(issue.severity == "warning" for issue in duplicates))
+                self.assertFalse(any(issue.severity == "error" for issue in result.issues))
+                self.assertEqual(result.warning_count, 2)
         self.assertFalse(missing_lock.exists())
 
     def test_output_has_two_sheets_no_formulas_and_only_actual_binding_in_log(self):

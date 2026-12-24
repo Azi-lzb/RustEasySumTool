@@ -51,6 +51,19 @@ def append_run_log(workbook, template, sources, run_time, result):
     counts = "；".join(f"{name} {count} 个单元格" for name, count in result_function_counts(result).items())
     config_path = getattr(result, "config_path", None)
     bindings = getattr(result, "function_bindings", {})
+    selected = getattr(result, "selected_source_count", 0) or result.source_count
+    duplicates = sum(getattr(issue, "code", "") == "duplicate_source" for issue in result.issues)
+    locks = sum(getattr(issue, "code", "") == "lock_file" for issue in result.issues)
+    skipped = max(0, selected - result.source_count)
+    duplicate_note = (
+        f"发现 {duplicates} 份重复来源；默认未自动去重，均已计入汇总，请核对后自行移除重复项（明细见下方 duplicate_source 提醒）。"
+        if duplicates else "未发现重复来源。"
+    )
+    reconciliation = (
+        f"已选择 {selected} 份；参与汇总 {result.source_count} 份；跳过 {skipped} 份"
+        f"（~$临时锁文件 {locks} 份）。被跳过的来源未参与任何计算，明细见下方对应记录。{duplicate_note}"
+        if skipped else f"已选择 {selected} 份；全部 {result.source_count} 份参与汇总。{duplicate_note}"
+    )
     rows = [
         [stamp, "信息", "程序版本", "", __version__],
         [stamp, "信息", "模板", template.name, str(template)],
@@ -60,6 +73,7 @@ def append_run_log(workbook, template, sources, run_time, result):
             f"源文件 {result.source_count} 个；参与源表 {result.source_sheet_count} 张；"
             f"输出模板页 {result.template_sheet_count} 张；{counts}。"
         )],
+        [stamp, "信息", "来源对账", "", reconciliation],
         [stamp, "信息", "计算耗时", "", f"{result.duration_seconds:.3f} 秒（不含结果保存）"],
         [stamp, "信息", "计算约定", "", "非数值文字视为空白，SUM/AVG/WAVG/SUMPRODUCT/RATIO按0计算，COUNT不计数、MAX/MIN忽略；AVG分母为有效源文件总数；空白利率的权重仍进入加权分母；WAVG权重合计0（含正负抵消）时留空并加批注；SUMPRODUCT先逐文件相乘再求和；RATIO为分子合计除以分母合计，0/0留空并加批注，非0/0报错；真实0有效，全空极值0不代表真实极值；模板普通Excel公式保留并由Excel重算；来源错误值或公式无缓存时CLI列出错误位置。"],
     ]

@@ -107,7 +107,7 @@ class SummaryMenuTests(unittest.TestCase):
             events.append("path")
             return self.output_path
 
-        def aggregate(*args):
+        def aggregate(*args, **kwargs):
             events.append("aggregate")
             return self.result
 
@@ -124,6 +124,7 @@ class SummaryMenuTests(unittest.TestCase):
         self.default_path.assert_called_once_with(str(self.template), str(self.output_dir))
         self.aggregate.assert_called_once_with(
             str(self.template), tuple(map(str, self.sources)), self.output_path,
+            progress=mock.ANY,
         )
         for path in (self.template, *self.sources):
             self.assertEqual(path.read_bytes(), b"original workbook")
@@ -200,7 +201,8 @@ class SummaryMenuTests(unittest.TestCase):
         self.menu.config_path = config
         self.assertEqual(self._run(["1", "2"]), 0)
         self.aggregate.assert_called_once_with(
-            str(self.template), tuple(map(str, self.sources)), self.output_path, config_path=config,
+            str(self.template), tuple(map(str, self.sources)), self.output_path,
+            progress=mock.ANY, config_path=config,
         )
         self.assertEqual(self.dialogs.method_calls, [
             mock.call.select_template(), mock.call.select_sources(str(self.template)),
@@ -301,7 +303,7 @@ class SummaryMenuTests(unittest.TestCase):
         self.assertIn("已取消当前操作", self._output())
 
     def test_interrupt_after_save_does_not_claim_no_output_or_delete_it(self):
-        def interrupted(*args):
+        def interrupted(*args, **kwargs):
             self.output_dir.mkdir()
             self.output_path.write_bytes(b"possibly complete output")
             raise KeyboardInterrupt

@@ -32,7 +32,13 @@ def _identity(path: Path) -> str:
 def _same_file(left: Path, right: Path) -> bool:
     if _identity(left) == _identity(right):
         return True
-    return left.exists() and right.exists() and left.samefile(right)
+    try:
+        left_stat, right_stat = left.stat(), right.stat()
+        if (left_stat.st_size, left_stat.st_mtime_ns) != (right_stat.st_size, right_stat.st_mtime_ns):
+            return False
+        return left.samefile(right)
+    except OSError:
+        return False
 
 
 def _fingerprint(path: Path):
@@ -140,6 +146,8 @@ def _publish(workbook, output: Path, cancel_event):
 def aggregate(template_path, source_paths, output_path, progress=None, cancel_event=None, *, config_path=None) -> AggregationResult:
     started = time.perf_counter()
     run_time = datetime.now()
+    source_paths = list(source_paths)
+    selected_source_count = len(source_paths)
     template = Path(template_path).expanduser().resolve()
     output = Path(output_path).expanduser().resolve()
     issues = []
@@ -154,14 +162,10 @@ def aggregate(template_path, source_paths, output_path, progress=None, cancel_ev
     if output.parent.exists() and not output.parent.is_dir():
         raise AggregationError("输出目录不是一个文件夹。")
     sources = []
-    seen = set()
+    known_paths = {}
+    known_files = {}
     for candidate in source_paths:
         source = Path(candidate).expanduser().resolve()
-        identity = _identity(source)
-        if identity in seen or any(_same_file(source, existing) for existing in sources):
-            issues.append(Issue("info", "duplicate_source", "重复选择的同一源文件已去重，只计算一次。", str(source)))
-            continue
-        seen.add(identity)
         if _same_file(source, template):
             raise AggregationError("模板不能同时作为待汇总源文件。")
         if _same_file(source, output):
@@ -171,6 +175,24 @@ def aggregate(template_path, source_paths, output_path, progress=None, cancel_ev
             continue
         if source.suffix.lower() != ".xlsx" or not source.is_file():
             raise AggregationError(f"源文件不存在或不是 .xlsx：{source}")
+        identity = _identity(source)
+        try:
+            stat = source.stat()
+            physical = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            physical = None
+        # 只提示重复，不自动去重：每个有效选择都保留并参与计算。
+        existing = known_files.get(physical) if physical is not None else known_paths.get(identity)
+        if existing is not None:
+            message = (
+                "检测到重复来源（与已选文件为同一物理文件）；默认未自动去重，"
+                f"本次仍参与计算，请核对后自行移除。已存在：{existing}。"
+            )
+            issues.append(Issue("warning", "duplicate_source", message, str(source)))
+        else:
+            known_paths[identity] = source
+            if physical is not None:
+                known_files[physical] = source
         sources.append(source)
     if not sources:
         raise AggregationError("请至少选择一份有效的 .xlsx 源工作簿。")
@@ -276,7 +298,8 @@ def aggregate(template_path, source_paths, output_path, progress=None, cancel_ev
             if is_alias(rule.function_name)
         }
         result = AggregationResult(
-            output_path=output, source_count=len(sources), rule_count=len(rules), issues=issues,
+            output_path=output, source_count=len(sources), rule_count=len(rules),
+            selected_source_count=selected_source_count, issues=issues,
             duration_seconds=time.perf_counter() - started, source_sheet_count=source_sheet_count,
             template_sheet_count=template_sheet_count,
             sum_rule_count=counts.get("SUM", 0), wavg_rule_count=counts.get("WAVG", 0),

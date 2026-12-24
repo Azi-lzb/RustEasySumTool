@@ -2,6 +2,7 @@ use crate::model::Severity;
 use crate::numbers::{Number, context, divide};
 use crate::rules::Reference;
 use bigdecimal::{BigDecimal, Zero};
+use std::any::Any;
 
 #[derive(Clone, Debug)]
 pub struct Notice {
@@ -52,9 +53,22 @@ impl CalculationResult {
     }
 }
 
-pub trait Calculator {
+pub trait Calculator: Send + Any {
     fn add(&mut self, values: &[Number]) -> Vec<Notice>;
     fn finish(&self, source_count: usize) -> CalculationResult;
+    /// Combine the accumulation state of another calculator of the same
+    /// built-in kind. Custom calculators keep the default and force the
+    /// engine to use the sequential path.
+    fn merge_from(&mut self, _other: &dyn Calculator) -> bool {
+        false
+    }
+    /// Fixed-ordinal calculators (MAX/MIN) record the real global source
+    /// index before each source is fed to them by a worker thread.
+    fn begin_source(&mut self, _index: usize) {}
+}
+
+fn downcast<T: 'static>(calculator: &dyn Calculator) -> Option<&T> {
+    (calculator as &dyn Any).downcast_ref::<T>()
 }
 
 #[derive(Clone)]
@@ -65,6 +79,9 @@ pub struct FunctionSpec {
     pub variadic: bool,
     pub allow_ranges: bool,
     pub matching_shapes: bool,
+    /// True only for the eight built-in calculators, whose partial state can
+    /// be merged safely across worker threads.
+    pub(crate) mergeable: bool,
 }
 
 impl FunctionSpec {
@@ -76,6 +93,7 @@ impl FunctionSpec {
             variadic: false,
             allow_ranges: false,
             matching_shapes: false,
+            mergeable: false,
         }
     }
 
@@ -162,7 +180,7 @@ impl Default for FunctionRegistry {
         });
         weighted.allow_ranges = true;
         weighted.matching_shapes = true;
-        Self {
+        let mut registry = Self {
             specifications: vec![
                 sum,
                 FunctionSpec::new("AVG", &["取数单元格"], || Box::new(Average::default())),
@@ -181,7 +199,11 @@ impl Default for FunctionRegistry {
                     Box::new(Ratio::default())
                 }),
             ],
+        };
+        for specification in &mut registry.specifications {
+            specification.mergeable = true;
         }
+        registry
     }
 }
 
@@ -199,6 +221,13 @@ impl Calculator for Sum {
     }
     fn finish(&self, _: usize) -> CalculationResult {
         CalculationResult::new(self.total.clone())
+    }
+    fn merge_from(&mut self, other: &dyn Calculator) -> bool {
+        let Some(other) = downcast::<Sum>(other) else {
+            return false;
+        };
+        self.total = context().add_refs(&self.total, &other.total);
+        true
     }
 }
 
@@ -218,6 +247,13 @@ impl Calculator for Average {
             "AVG至少需要一份有效源文件。",
         )
     }
+    fn merge_from(&mut self, other: &dyn Calculator) -> bool {
+        let Some(other) = downcast::<Average>(other) else {
+            return false;
+        };
+        self.sum.total = context().add_refs(&self.sum.total, &other.sum.total);
+        true
+    }
 }
 
 #[derive(Default)]
@@ -232,6 +268,13 @@ impl Calculator for SumProduct {
     }
     fn finish(&self, _: usize) -> CalculationResult {
         CalculationResult::new(self.total.clone())
+    }
+    fn merge_from(&mut self, other: &dyn Calculator) -> bool {
+        let Some(other) = downcast::<SumProduct>(other) else {
+            return false;
+        };
+        self.total = context().add_refs(&self.total, &other.total);
+        true
     }
 }
 
@@ -262,6 +305,14 @@ impl Calculator for Ratio {
             "zero_denominator",
             "RATIO 分母合计为0，无法计算合计比率，请核对空白、零值或正负抵消。",
         )
+    }
+    fn merge_from(&mut self, other: &dyn Calculator) -> bool {
+        let Some(other) = downcast::<Ratio>(other) else {
+            return false;
+        };
+        self.numerator = context().add_refs(&self.numerator, &other.numerator);
+        self.denominator = context().add_refs(&self.denominator, &other.denominator);
+        true
     }
 }
 
@@ -334,6 +385,16 @@ impl Calculator for Weighted {
         }
         CalculationResult::new(divide(&self.numerator, &self.denominator))
     }
+    fn merge_from(&mut self, other: &dyn Calculator) -> bool {
+        let Some(other) = downcast::<Weighted>(other) else {
+            return false;
+        };
+        self.has_nonzero_weight |= other.has_nonzero_weight;
+        self.has_nonzero_rate |= other.has_nonzero_rate;
+        self.numerator = context().add_refs(&self.numerator, &other.numerator);
+        self.denominator = context().add_refs(&self.denominator, &other.denominator);
+        true
+    }
 }
 
 fn quotient(
@@ -368,6 +429,9 @@ impl Extreme {
     }
 }
 impl Calculator for Extreme {
+    fn begin_source(&mut self, index: usize) {
+        self.ordinal = index;
+    }
     fn add(&mut self, values: &[Number]) -> Vec<Notice> {
         let index = self.ordinal;
         self.ordinal += 1;
@@ -411,6 +475,31 @@ impl Calculator for Extreme {
             ..CalculationResult::default()
         }
     }
+    fn merge_from(&mut self, other: &dyn Calculator) -> bool {
+        let Some(other) = downcast::<Extreme>(other) else {
+            return false;
+        };
+        if self.maximum != other.maximum {
+            return false;
+        }
+        let Some(other_best) = other.best.as_ref() else {
+            return true;
+        };
+        let replace = match &self.best {
+            None => true,
+            Some(best) if self.maximum => other_best > best,
+            Some(best) => other_best < best,
+        };
+        if replace {
+            self.best = Some(other_best.clone());
+            self.sources = other.sources.clone();
+        } else if self.best.as_ref() == Some(other_best) {
+            self.sources.extend(other.sources.iter().cloned());
+        }
+        // Workers finish out of order; keep tie provenance in source order.
+        self.sources.sort_by_key(|source| source.source_index);
+        true
+    }
 }
 
 #[derive(Default)]
@@ -426,5 +515,12 @@ impl Calculator for Count {
     }
     fn finish(&self, _: usize) -> CalculationResult {
         CalculationResult::new(BigDecimal::from(self.count))
+    }
+    fn merge_from(&mut self, other: &dyn Calculator) -> bool {
+        let Some(other) = downcast::<Count>(other) else {
+            return false;
+        };
+        self.count += other.count;
+        true
     }
 }

@@ -24,12 +24,44 @@ pub(crate) fn append_run_log(
         .map(|(name, count)| format!("{name} {count} 个单元格"))
         .collect::<Vec<_>>()
         .join("；");
+    let duplicates = result
+        .issues
+        .iter()
+        .filter(|issue| issue.code == "duplicate_source")
+        .count();
+    let locks = result
+        .issues
+        .iter()
+        .filter(|issue| issue.code == "lock_file")
+        .count();
+    let skipped = result
+        .selected_source_count
+        .saturating_sub(result.source_count);
+    let duplicate_note = if duplicates > 0 {
+        format!(
+            "发现 {duplicates} 份重复来源；默认未自动去重，均已计入汇总，请核对后自行移除重复项（明细见下方 duplicate_source 提醒）。"
+        )
+    } else {
+        "未发现重复来源。".into()
+    };
+    let reconciliation = if skipped > 0 {
+        format!(
+            "已选择 {} 份；参与汇总 {} 份；跳过 {} 份（~$临时锁文件 {} 份）。被跳过的来源未参与任何计算，明细见下方对应记录。{duplicate_note}",
+            result.selected_source_count, result.source_count, skipped, locks
+        )
+    } else {
+        format!(
+            "已选择 {} 份；全部 {} 份参与汇总。{duplicate_note}",
+            result.selected_source_count, result.source_count,
+        )
+    };
     let mut rows=vec![
         row("信息","程序版本",String::new(),format!("{} Rust",env!("CARGO_PKG_VERSION"))),
         row("信息","模板",template.file_name().unwrap_or_default().to_string_lossy().into(),template.display().to_string()),
         row("信息","输出文件",result.output_path.file_name().unwrap_or_default().to_string_lossy().into(),result.output_path.display().to_string()),
         row("信息","配置文件",String::new(),result.config_path.as_ref().map_or_else(||"默认配置不存在，可使用直接函数及兼容旧别名。".into(),|path|path.display().to_string())),
         row("信息","汇总统计",String::new(),format!("源文件 {} 个；参与源表 {} 张；输出模板页 {} 张；{counts}。",result.source_count,result.source_sheet_count,result.template_sheet_count)),
+        row("信息","来源对账",String::new(),reconciliation),
         row("信息","计算耗时",String::new(),format!("{:.3} 秒（不含结果保存）",result.duration_seconds)),
         row("信息","计算约定",String::new(),"非数值文字视为空白，SUM/AVG/WAVG/SUMPRODUCT/RATIO按0计算，COUNT不计数、MAX/MIN忽略；AVG分母为有效源文件总数；空白利率的权重仍进入加权分母；WAVG权重合计0（含正负抵消）时留空并加批注；SUMPRODUCT先逐文件相乘再求和；RATIO为分子合计除以分母合计，0/0留空并加批注，非0/0报错；真实0有效，全空极值0不代表真实极值；模板普通Excel公式保留并由Excel重算；来源错误值或公式无缓存时CLI列出错误位置。".into()),
     ];

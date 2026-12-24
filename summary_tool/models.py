@@ -41,6 +41,8 @@ class AggregationResult:
     output_path: Path
     source_count: int
     rule_count: int
+    # Paths supplied by the caller, before lock-file and duplicate filtering.
+    selected_source_count: int = 0
     issues: list[Issue] = field(default_factory=list)
     duration_seconds: float = 0.0
     source_sheet_count: int = 0

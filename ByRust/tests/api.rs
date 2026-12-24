@@ -342,14 +342,24 @@ fn full_existing_log_fails_without_touching_history() {
     assert!(!request.output_path.exists());
 }
 #[test]
-fn hardlink_deduplication_preserves_real_file_count() {
+fn hardlink_is_flagged_but_not_deduplicated_by_default() {
     let (_directory, mut request) = fixture();
     let alias = request.source_paths[0].with_file_name("hardlink.xlsx");
     std::fs::hard_link(&request.source_paths[0], &alias).unwrap();
     request.source_paths.push(alias);
     let result = aggregate(&request, &RunControl::default()).unwrap();
-    assert_eq!(result.source_count, 1);
-    assert_eq!(number(&request.output_path, "K4"), 12.0);
+    assert_eq!(result.selected_source_count, 2);
+    assert_eq!(result.source_count, 2);
+    // The user must remove the duplicate themselves; both selections count.
+    assert_eq!(number(&request.output_path, "K4"), 24.0);
+    let warnings = result
+        .issues
+        .iter()
+        .filter(|issue| issue.code == "duplicate_source")
+        .collect::<Vec<_>>();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].severity, Severity::Warning);
+    assert!(warnings[0].message.contains("默认未自动去重"));
 }
 #[test]
 fn incomplete_configuration_and_alias_chains_fail() {
@@ -397,4 +407,141 @@ fn distinct_unicode_paths_are_not_casefolded_into_duplicates() {
     let result = aggregate(&request, &RunControl::default()).unwrap();
     assert_eq!(result.source_count, 2);
     assert_eq!(number(&request.output_path, "K4"), 30.0);
+}
+
+#[test]
+fn parallel_matches_sequential_including_ties_and_progress() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    let cells = [
+        ("A1", "SUM(B1)"),
+        ("A2", "WAVG(B1,C1)"),
+        ("A3", "AVG(B1)"),
+        ("A4", "MAX(B1)"),
+        ("A5", "MIN(B1)"),
+        ("A6", "COUNT(B1)"),
+        ("A7", "SUMPRODUCT(B1,C1)"),
+        ("A8", "RATIO(B1,C1)"),
+    ];
+    workbook(&path("template.xlsx"), &[("表", &cells)]);
+    let mut requests = Vec::new();
+    for (index, value) in [6, 6, 3, 6, 5, 6].into_iter().enumerate() {
+        let source = path(&format!("source-{index}.xlsx"));
+        let weight = (index + 1) * 10;
+        workbook(
+            &source,
+            &[(
+                "表",
+                &[("B1", &value.to_string()), ("C1", &weight.to_string())],
+            )],
+        );
+        requests.push(source);
+    }
+    let request = |output: &str| AggregationRequest {
+        template_path: path("template.xlsx"),
+        source_paths: requests.clone(),
+        output_path: path(output),
+        config_path: None,
+    };
+    let sequential = Aggregator::default()
+        .with_threads(1)
+        .aggregate(&request("sequential.xlsx"), &RunControl::default())
+        .unwrap();
+    let done = std::cell::RefCell::new(Vec::new());
+    let progress = |completed: usize, _: usize, _: &str| {
+        done.borrow_mut().push(completed);
+    };
+    let threaded = Aggregator::default()
+        .with_threads(4)
+        .aggregate(
+            &request("parallel.xlsx"),
+            &RunControl {
+                cancel: None,
+                progress: Some(&progress),
+            },
+        )
+        .unwrap();
+    assert_eq!(threaded.selected_source_count, 6);
+    assert_eq!(threaded.source_count, 6);
+    for row in 1..=8 {
+        assert_eq!(
+            number(&request("sequential.xlsx").output_path, &format!("A{row}")),
+            number(&request("parallel.xlsx").output_path, &format!("A{row}")),
+            "row {row} differs between sequential and parallel aggregation"
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(&sequential.issues).unwrap(),
+        serde_json::to_value(&threaded.issues).unwrap(),
+        "issue order and tied MAX provenance must not depend on scheduling"
+    );
+    let done = done.into_inner();
+    assert_eq!(done.first(), Some(&0));
+    assert_eq!(done.last(), Some(&7));
+    assert!(done.windows(2).all(|pair| pair[0] <= pair[1]));
+    let tied = threaded
+        .issues
+        .iter()
+        .filter(|issue| issue.code == "result_source" && issue.template_cell == "A4")
+        .map(|issue| issue.source_file.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        tied,
+        [0, 1, 3, 5]
+            .map(|index| requests[index].display().to_string())
+            .to_vec()
+    );
+}
+
+#[test]
+fn duplicates_warn_and_stay_counted_while_lock_files_are_skipped() {
+    let (_directory, mut request) = fixture();
+    let second = request.template_path.with_file_name("second.xlsx");
+    workbook(&second, &[("表", &[("K4", "18")])]);
+    let lock = request.template_path.with_file_name("~$temporary.xlsx");
+    request.source_paths = vec![
+        request.source_paths[0].clone(),
+        second,
+        request.source_paths[0].clone(),
+        lock,
+    ];
+    let result = aggregate(&request, &RunControl::default()).unwrap();
+    assert_eq!(result.selected_source_count, 4);
+    assert_eq!(result.source_count, 3);
+    let duplicate = result
+        .issues
+        .iter()
+        .find(|issue| issue.code == "duplicate_source")
+        .expect("duplicate warning");
+    assert_eq!(duplicate.severity, Severity::Warning);
+    assert!(duplicate.message.contains("仍参与计算"));
+    assert_eq!(
+        result
+            .issues
+            .iter()
+            .filter(|issue| issue.code == "lock_file")
+            .count(),
+        1
+    );
+    // 12 + 18 + 12: the repeated source is deliberately counted twice.
+    assert_eq!(number(&request.output_path, "K4"), 42.0);
+    let book = umya_spreadsheet::reader::xlsx::read(&request.output_path).unwrap();
+    let log = book.sheet_by_name("运行日志").unwrap();
+    let reconciliation = (1..=log.highest_row())
+        .map(|row| log.value((4, row)))
+        .find(|label| label == "来源对账")
+        .expect("reconciliation row in run log");
+    assert_eq!(reconciliation, "来源对账");
+    let details = (1..=log.highest_row())
+        .find_map(|row| {
+            let label = log.value((4, row));
+            (label == "来源对账").then(|| log.value((6, row)).to_string())
+        })
+        .unwrap();
+    assert!(details.contains("已选择 4 份"), "{details}");
+    assert!(details.contains("参与汇总 3 份"), "{details}");
+    assert!(details.contains("跳过 1 份"), "{details}");
+    assert!(details.contains("~$临时锁文件 1 份"), "{details}");
+    assert!(details.contains("发现 1 份重复来源"), "{details}");
+    assert!(details.contains("默认未自动去重"), "{details}");
 }

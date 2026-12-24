@@ -110,13 +110,18 @@ class ProductRatioFileTests(unittest.TestCase):
         first = self.write_workbook("甲.xlsx", {"A5": 2, "B5": 10})
         second = self.write_workbook("乙.xlsx", {"A5": 6, "B5": 90})
         result = self.run_batch([first, first, second])
-        self.assertEqual(result.source_count, 2)
+        # 默认不去重：重复选择的第一份仍参与计算，并给出警告。
+        self.assertEqual(result.source_count, 3)
+        self.assertTrue(any(issue.code == "duplicate_source" and issue.severity == "warning"
+                            for issue in result.issues))
         self.assertEqual(result.function_counts, {"SUMPRODUCT": 2, "RATIO": 2})
         self.assertEqual(result.function_bindings, {"FUN_7": "SUMPRODUCT", "FUN_8": "RATIO"})
         workbook = load_workbook(self.output)
         try:
-            self.assertEqual([workbook["报表"][cell].value for cell in ("D5", "E5", "F5", "G5")],
-                             [560, 560, 0.08, 0.08])
+            values = [workbook["报表"][cell].value for cell in ("D5", "E5", "F5", "G5")]
+            self.assertEqual(values[:2], [580, 580])
+            self.assertAlmostEqual(values[2], 10 / 110, places=15)
+            self.assertAlmostEqual(values[3], 10 / 110, places=15)
             self.assertEqual(workbook["报表"]["G5"].number_format, "0.0%")
             log = "\n".join(str(cell.value) for row in workbook["运行日志"] for cell in row)
             for text in ("SUMPRODUCT", "RATIO", "FUN_7", "FUN_8"):

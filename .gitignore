@@ -5,6 +5,7 @@
 /.zcode/
 /dist/
 /outputs/
+/backup/
 
 # Original business workbooks stay local; only fictional examples are versioned.
 /示例数据/批量导出核查表/
