@@ -45,6 +45,14 @@ fn successful_cli_keeps_warnings_in_run_log() {
         String::from_utf8_lossy(&completed.stdout),
         String::from_utf8_lossy(&completed.stderr)
     );
+    // The success message is printed once by the CLI, not once by the engine too.
+    assert_eq!(
+        String::from_utf8_lossy(&completed.stdout)
+            .matches(&output.display().to_string())
+            .count(),
+        1
+    );
+    assert!(!String::from_utf8_lossy(&completed.stderr).contains("汇总完成："));
     assert!(!terminal.contains("利率空白"));
     assert!(!terminal.contains("权重仍进入分母"));
     assert!(!terminal.contains("提醒"));

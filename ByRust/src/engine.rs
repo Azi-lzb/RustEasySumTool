@@ -810,11 +810,7 @@ impl Aggregator {
             .persist_noclobber(&output)
             .map_err(|error| failure(format!("结果发布失败，不覆盖现有文件：{}", error.error)))?;
         result.duration_seconds = started.elapsed().as_secs_f64();
-        control.report(
-            sources.len() + 1,
-            sources.len() + 1,
-            &format!("汇总完成：{}", output.display()),
-        );
+        control.report(sources.len() + 1, sources.len() + 1, "汇总完成。");
         Ok(result)
     }
 }
