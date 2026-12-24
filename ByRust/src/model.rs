@@ -41,6 +41,42 @@ impl Issue {
     }
 }
 
+/// Human-facing Chinese label for a built-in diagnostic code. Machine-readable
+/// JSON keeps the stable `code` value; console summaries and run-log labels use
+/// this mapping instead of raw identifiers such as `text_as_zero`. Unknown or
+/// custom codes pass through unchanged.
+pub fn code_label(code: &str) -> &str {
+    match code {
+        "invalid_rule" => "模板指令无效",
+        "template_excel_error" => "模板含Excel错误值",
+        "missing_sheet" => "缺少工作表",
+        "excel_error" => "Excel错误值",
+        "formula_cache_missing" => "公式缺少缓存",
+        "read_failed" => "读取工作表失败",
+        "invalid_number" => "数值无效",
+        "source_changed" => "源文件发生变化",
+        "open_failed" => "文件无法打开",
+        "numeric_range" => "数值超出范围",
+        "invalid_result_source" => "结果来源索引无效",
+        "text_as_zero" => "非数值文字按0处理",
+        "blank_rate_with_weight" => "利率空白按0%",
+        "negative_weight" => "负权重",
+        "zero_weight" => "权重合计为0",
+        "no_weight_data" => "无可用权重数据",
+        "zero_denominator" => "分母为0",
+        "empty_ratio" => "比率结果留空",
+        "no_sources" => "缺少来源文件",
+        "no_valid_values" => "无有效极值",
+        "source_comment_full" => "批注空间不足",
+        "duplicate_source" => "重复来源",
+        "lock_file" => "临时锁文件",
+        "template_formula_ignored" => "模板普通公式已保留",
+        "result_source" => "结果来源",
+        "result_source_note" => "结果来源说明",
+        _ => code,
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AggregationError {
     pub message: String,
@@ -141,5 +177,48 @@ impl RunControl<'_> {
         if let Some(progress) = self.progress {
             progress(done, total, message);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_in_diagnostic_codes_have_chinese_labels() {
+        let codes = [
+            "invalid_rule",
+            "template_excel_error",
+            "missing_sheet",
+            "excel_error",
+            "formula_cache_missing",
+            "read_failed",
+            "invalid_number",
+            "source_changed",
+            "open_failed",
+            "numeric_range",
+            "invalid_result_source",
+            "text_as_zero",
+            "blank_rate_with_weight",
+            "negative_weight",
+            "zero_weight",
+            "no_weight_data",
+            "zero_denominator",
+            "empty_ratio",
+            "no_sources",
+            "no_valid_values",
+            "source_comment_full",
+            "duplicate_source",
+            "lock_file",
+            "template_formula_ignored",
+            "result_source",
+            "result_source_note",
+        ];
+        for code in codes {
+            let label = code_label(code);
+            assert_ne!(label, code, "{code} has no Chinese label");
+            assert!(!label.is_ascii(), "{code}: {label}");
+        }
+        assert_eq!(code_label("custom_code"), "custom_code");
     }
 }

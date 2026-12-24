@@ -1,6 +1,6 @@
 use crate::{
     functions::FunctionRegistry,
-    model::{AggregationResult, Result, Severity},
+    model::{AggregationResult, Result, Severity, code_label},
     package::failure,
     provenance::{split_log_text, utf16_length},
 };
@@ -104,7 +104,7 @@ pub(crate) fn append_run_log(
             positions.push(format!("源 {}!{}", issue.source_sheet, issue.source_cell));
         }
         let label = if positions.is_empty() {
-            issue.code.clone()
+            code_label(&issue.code).to_string()
         } else {
             positions.join("；")
         };

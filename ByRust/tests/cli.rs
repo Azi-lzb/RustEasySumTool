@@ -19,7 +19,7 @@ fn workbook(path: &Path, instructions: bool, zero_total_weight: bool) {
 }
 
 #[test]
-fn successful_cli_keeps_warnings_in_run_log() {
+fn successful_cli_summarizes_warnings_and_points_to_run_log() {
     let directory = tempfile::tempdir().unwrap();
     let template = directory.path().join("template.xlsx");
     let source = directory.path().join("source.xlsx");
@@ -53,11 +53,15 @@ fn successful_cli_keeps_warnings_in_run_log() {
         1
     );
     assert!(!String::from_utf8_lossy(&completed.stderr).contains("汇总完成："));
-    assert!(!terminal.contains("利率空白"));
-    assert!(!terminal.contains("权重仍进入分母"));
-    assert!(!terminal.contains("提醒"));
     assert!(!terminal.contains("业务明细!D7"));
     assert!(!terminal.contains("业务明细!F7"));
+    assert!(terminal.contains("2 条提醒"));
+    assert!(terminal.contains("涉及 1 份来源文件"));
+    assert!(terminal.contains("【利率空白按0%】共 2 处，涉及 1 份工作簿"));
+    assert!(terminal.contains("source.xlsx 的 业务明细：A7 —— 利率空白按0%，权重仍进入分母。"));
+    assert_eq!(terminal.matches("权重仍进入分母").count(), 1);
+    assert!(!terminal.contains("blank_rate_with_weight"));
+    assert!(terminal.contains("运行日志”页"));
     let result = umya_spreadsheet::reader::xlsx::read(&output).unwrap();
     let log = result.sheet_by_name("运行日志").unwrap();
     let warnings = (1..=log.highest_row())
@@ -100,9 +104,13 @@ fn failed_cli_prints_errors_without_warning_dump() {
         String::from_utf8_lossy(&completed.stdout),
         String::from_utf8_lossy(&completed.stderr)
     );
-    assert!(terminal.contains("missing_sheet"));
-    assert!(terminal.contains("second.xlsx"));
-    assert!(terminal.contains("业务明细!A7"));
+    assert!(terminal.contains("缺少工作表"));
+    assert!(!terminal.contains("missing_sheet"));
+    assert!(terminal.contains("【缺少工作表】涉及 1 份工作簿"));
+    assert!(terminal.contains("second.xlsx：缺少工作表“业务明细”"));
+    assert!(terminal.contains("共检查 2 份工作簿，发现"));
+    assert!(terminal.contains("个错误类型、1 份工作簿；未生成汇总结果。"));
+    assert!(!terminal.contains("业务明细!A7"));
     assert!(!terminal.contains("利率空白"));
     assert!(!terminal.contains("负权重"));
     assert!(!terminal.contains("blank_rate_with_weight"));

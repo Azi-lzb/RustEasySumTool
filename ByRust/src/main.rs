@@ -1,11 +1,13 @@
 use clap::Parser;
+use excel_summary::model::{Issue, Severity, code_label};
 use excel_summary::{
     AggregationRequest, AggregationResult, Aggregator, RunControl, default_output_path,
 };
 use std::{
     cell::Cell,
+    collections::{BTreeMap, BTreeSet},
     io::{self, IsTerminal, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -48,18 +50,115 @@ fn format_span(seconds: f64) -> String {
     format!("{}分{:02}秒", total / 60, total % 60)
 }
 
-fn short_message(message: &str) -> String {
-    const LIMIT: usize = 44;
-    let cleaned = message.replace(['\r', '\n'], " ");
-    let count = cleaned.chars().count();
-    if count <= LIMIT {
-        cleaned
+/// Conservative terminal column width: printable ASCII is one column and
+/// every other printable character is treated as two. Over-estimating is safe
+/// for padding (replacing a shorter line with spaces never wraps past the
+/// terminal width cap) and prevents CJK leftovers after a `\r` clear.
+fn char_width(character: char) -> usize {
+    let code = character as u32;
+    if character.is_control()
+        || code == 0x200B
+        || (0x0300..=0x036F).contains(&code)
+        || (0x1AB0..=0x1AFF).contains(&code)
+        || (0x1DC0..=0x1DFF).contains(&code)
+        || (0x20D0..=0x20FF).contains(&code)
+        || (0xFE00..=0xFE0F).contains(&code)
+        || (0xFE20..=0xFE2F).contains(&code)
+    {
+        0
+    } else if character.is_ascii() {
+        1
     } else {
-        format!(
-            "…{}",
-            cleaned.chars().skip(count - LIMIT + 1).collect::<String>()
-        )
+        2
     }
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
+/// Turn the engine's per-file progress message into just the filename for
+/// the live line. The live line already carries done/total itself.
+fn progress_detail(message: &str) -> String {
+    let cleaned = message.replace(['\r', '\n'], " ");
+    if let Some(rest) = cleaned.strip_prefix("已检查 ")
+        && let Some(position) = rest.rfind('（')
+    {
+        return rest[..position].to_string();
+    }
+    cleaned
+}
+
+fn clip_tail_width(text: &str, limit: usize) -> String {
+    if display_width(text) <= limit {
+        return text.to_string();
+    }
+    let ellipsis = '…';
+    let ellipsis_width = char_width(ellipsis);
+    let mut remaining = limit.saturating_sub(ellipsis_width);
+    let mut kept = Vec::new();
+    for character in text.chars().rev() {
+        let width = char_width(character);
+        if width > remaining {
+            break;
+        }
+        remaining -= width;
+        kept.push(character);
+    }
+    kept.reverse();
+    let mut result = String::from("…");
+    result.extend(kept);
+    if display_width(&result) > limit {
+        String::new()
+    } else {
+        result
+    }
+}
+
+#[cfg(windows)]
+fn terminal_columns() -> Option<usize> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct Coord {
+        x: i16,
+        y: i16,
+    }
+    #[repr(C)]
+    struct SmallRect {
+        left: i16,
+        top: i16,
+        right: i16,
+        bottom: i16,
+    }
+    #[repr(C)]
+    struct ConsoleScreenBufferInfo {
+        size: Coord,
+        cursor: Coord,
+        attributes: u16,
+        window: SmallRect,
+        maximum_window_size: Coord,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleScreenBufferInfo(
+            handle: *mut core::ffi::c_void,
+            info: *mut ConsoleScreenBufferInfo,
+        ) -> i32;
+    }
+    let mut info = std::mem::MaybeUninit::<ConsoleScreenBufferInfo>::uninit();
+    let ok = unsafe { GetConsoleScreenBufferInfo(io::stderr().as_raw_handle(), info.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    let columns = i32::from(info.window.right) - i32::from(info.window.left) + 1;
+    (columns > 0).then_some(columns as usize)
+}
+
+#[cfg(not(windows))]
+fn terminal_columns() -> Option<usize> {
+    std::env::var("COLUMNS").ok()?.parse().ok()
 }
 
 /// In an interactive console the same line is refreshed in place so a large
@@ -68,6 +167,7 @@ struct ProgressDisplay {
     tty: bool,
     started: Instant,
     line_width: Cell<usize>,
+    columns: usize,
 }
 
 impl ProgressDisplay {
@@ -76,6 +176,7 @@ impl ProgressDisplay {
             tty: io::stderr().is_terminal(),
             started: Instant::now(),
             line_width: Cell::new(0),
+            columns: terminal_columns().unwrap_or(100).clamp(40, 200),
         }
     }
 
@@ -87,17 +188,26 @@ impl ProgressDisplay {
             return;
         }
         if done > 0 && done < total {
+            // `total` includes the final save step internally; the reading
+            // progress shown to users only counts source workbooks.
+            let work_total = total.saturating_sub(1).max(1);
             let elapsed = self.started.elapsed().as_secs_f64().max(0.001);
             let rate = done as f64 / elapsed;
-            let remaining = (total - done) as f64 / rate.max(f64::MIN_POSITIVE);
-            let percent = done * 100 / total;
-            let line = format!(
-                "读取进度 {done}/{total}（{percent}%） | 已用 {} | {rate:.1} 份/秒 | 剩余约 {} | {}",
+            let remaining = work_total.saturating_sub(done) as f64 / rate.max(f64::MIN_POSITIVE);
+            let percent = (done * 100 / work_total).min(100);
+            let prefix = format!(
+                "进度 {done}/{work_total}（{percent}%） | 已用 {} | {rate:.1} 份/秒 | 剩余约 {} | ",
                 format_span(elapsed),
                 format_span(remaining),
-                short_message(message)
             );
-            let width = line.chars().count();
+            let available = self.columns.saturating_sub(display_width(&prefix));
+            let detail = if done >= work_total && message.starts_with("已检查") {
+                clip_tail_width("所有来源已读取", available.saturating_sub(1))
+            } else {
+                clip_tail_width(&progress_detail(message), available.saturating_sub(1))
+            };
+            let line = format!("{prefix}{detail}");
+            let width = display_width(&line);
             let previous = self.line_width.replace(width);
             let _ = write!(stderr, "\r{line}");
             if previous > width {
@@ -106,21 +216,30 @@ impl ProgressDisplay {
             let _ = stderr.flush();
             return;
         }
-        let previous = self.line_width.replace(0);
-        if previous > 0 {
-            let _ = write!(stderr, "\r{}\r", " ".repeat(previous));
+        // Keep the final speed/progress line visible above the completion or
+        // error summary instead of erasing it.
+        if self.line_width.replace(0) > 0 {
+            let _ = writeln!(stderr);
         }
         let _ = writeln!(stderr, "{message}");
         let _ = stderr.flush();
     }
+
+    /// Finish the live progress line with a newline before an early error
+    /// report, while keeping the speed line visible to the user.
+    fn finish_line(&self) {
+        if !self.tty {
+            return;
+        }
+        if self.line_width.replace(0) > 0 {
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr);
+            let _ = stderr.flush();
+        }
+    }
 }
 
 fn print_source_reconciliation(result: &AggregationResult) {
-    let duplicates = result
-        .issues
-        .iter()
-        .filter(|issue| issue.code == "duplicate_source")
-        .count();
     let locks = result
         .issues
         .iter()
@@ -145,18 +264,6 @@ fn print_source_reconciliation(result: &AggregationResult) {
     }
     summary.push_str("）。");
     println!("{summary}");
-    if duplicates > 0 {
-        println!(
-            "  ⚠ 检测到 {duplicates} 份重复来源：默认未自动去重，重复项已全部计入本次汇总。请核对后自行移除并重新运行。"
-        );
-        for issue in &result.issues {
-            if issue.code == "duplicate_source" {
-                println!("    重复来源：{}", issue.source_file);
-                println!("      {}", issue.message);
-            }
-        }
-        println!("    重复明细同时写入结果文件的“运行日志”页。");
-    }
     if locks > 0 {
         for issue in &result.issues {
             if issue.code == "lock_file" {
@@ -168,6 +275,268 @@ fn print_source_reconciliation(result: &AggregationResult) {
         }
         println!("  锁文件明细同时写入结果文件的“运行日志”页。");
     }
+}
+
+fn split_cell(cell: &str) -> Option<(String, u32)> {
+    let split = cell.find(|character: char| character.is_ascii_digit())?;
+    let (column, row) = cell.split_at(split);
+    if column.is_empty()
+        || !column
+            .chars()
+            .all(|character| character.is_ascii_alphabetic())
+        || row.is_empty()
+    {
+        return None;
+    }
+    Some((column.to_ascii_uppercase(), row.parse().ok()?))
+}
+
+/// "A1", "A2", … "A103" -> "A1:A103". Multiple columns are listed separately.
+fn compress_cells<'a>(cells: impl IntoIterator<Item = &'a str>) -> String {
+    let mut by_column: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    let mut unparsed = Vec::new();
+    for cell in cells {
+        match split_cell(cell) {
+            Some((column, row)) => by_column.entry(column).or_default().push(row),
+            None => unparsed.push(cell.to_string()),
+        }
+    }
+    let mut columns = by_column.into_iter().collect::<Vec<_>>();
+    columns.sort_by(|(left, _), (right, _)| left.len().cmp(&right.len()).then(left.cmp(right)));
+    let mut parts = Vec::new();
+    for (column, mut rows) in columns {
+        rows.sort_unstable();
+        rows.dedup();
+        let mut index = 0;
+        while index < rows.len() {
+            let start = rows[index];
+            let mut end = start;
+            while index + 1 < rows.len() && rows[index + 1] == end + 1 {
+                index += 1;
+                end = rows[index];
+            }
+            if start == end {
+                parts.push(format!("{column}{start}"));
+            } else {
+                parts.push(format!("{column}{start}:{column}{end}"));
+            }
+            index += 1;
+        }
+    }
+    unparsed.sort();
+    unparsed.dedup();
+    parts.extend(unparsed);
+    parts.join(", ")
+}
+
+fn compress_references<'a>(references: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let mut by_sheet: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (sheet, cell) in references {
+        if !cell.is_empty() {
+            by_sheet.entry(sheet).or_default().push(cell);
+        }
+    }
+    by_sheet
+        .into_iter()
+        .map(|(sheet, cells)| {
+            let compressed = compress_cells(cells);
+            if sheet.is_empty() {
+                compressed
+            } else {
+                format!("{sheet}!{compressed}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
+fn display_file_name(file: &str) -> String {
+    Path::new(file)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Console report grouped by diagnostic type first, then by the affected
+/// workbook / worksheet / cells. Nothing is hidden from the full JSON list.
+fn format_categorized_findings(items: &[&Issue]) -> String {
+    let mut kinds: Vec<(&str, Vec<&Issue>)> = Vec::new();
+    for &issue in items {
+        if let Some((_, group)) = kinds.iter_mut().find(|(code, _)| *code == issue.code) {
+            group.push(issue);
+        } else {
+            kinds.push((issue.code.as_str(), vec![issue]));
+        }
+    }
+    let mut report = String::new();
+    for (code, group) in kinds {
+        let label = code_label(code);
+        if code == "missing_sheet" {
+            let mut missing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for issue in &group {
+                let file = if issue.source_file.is_empty() {
+                    "（未知工作簿）".to_string()
+                } else {
+                    display_file_name(&issue.source_file)
+                };
+                missing
+                    .entry(file)
+                    .or_default()
+                    .insert(issue.source_sheet.clone());
+            }
+            report.push_str(&format!("【{label}】涉及 {} 份工作簿\n", missing.len()));
+            for (file, sheets) in missing {
+                let names = sheets
+                    .into_iter()
+                    .filter(|sheet| !sheet.is_empty())
+                    .map(|sheet| format!("“{sheet}”"))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                if names.is_empty() {
+                    report.push_str(&format!("  {file}：缺少模板所需工作表\n"));
+                } else {
+                    report.push_str(&format!("  {file}：缺少工作表{names}\n"));
+                }
+            }
+            continue;
+        }
+        let workbooks = group
+            .iter()
+            .filter(|issue| !issue.source_file.is_empty())
+            .map(|issue| issue.source_file.as_str())
+            .collect::<BTreeSet<_>>();
+        if workbooks.is_empty() {
+            report.push_str(&format!("【{label}】共 {} 处\n", group.len()));
+        } else {
+            report.push_str(&format!(
+                "【{label}】共 {} 处，涉及 {} 份工作簿\n",
+                group.len(),
+                workbooks.len()
+            ));
+        }
+        let mut source_groups: Vec<(&str, &str, &str, Vec<&Issue>)> = Vec::new();
+        let mut template_groups: Vec<(&str, Vec<&Issue>)> = Vec::new();
+        for issue in &group {
+            if issue.source_file.is_empty() {
+                let message = issue.message.as_str();
+                if let Some((_, found)) = template_groups
+                    .iter_mut()
+                    .find(|(seen, _)| *seen == message)
+                {
+                    found.push(issue);
+                } else {
+                    template_groups.push((message, vec![issue]));
+                }
+                continue;
+            }
+            let key = (
+                issue.source_file.as_str(),
+                issue.source_sheet.as_str(),
+                issue.message.as_str(),
+            );
+            if let Some((_, _, _, found)) = source_groups
+                .iter_mut()
+                .find(|(file, sheet, message, _)| (*file, *sheet, *message) == key)
+            {
+                found.push(issue);
+            } else {
+                source_groups.push((key.0, key.1, key.2, vec![issue]));
+            }
+        }
+        for (file, sheet, message, found) in source_groups {
+            let cells = compress_cells(found.iter().map(|issue| issue.source_cell.as_str()));
+            let mut location = display_file_name(file);
+            if !sheet.is_empty() {
+                location.push_str(&format!(" 的 {sheet}"));
+            }
+            if !cells.is_empty() {
+                location.push_str(&format!("：{cells}"));
+            }
+            report.push_str(&format!("  {location} —— {message}\n"));
+        }
+        for (message, found) in template_groups {
+            let compressed = compress_references(
+                found
+                    .iter()
+                    .map(|issue| (issue.template_sheet.as_str(), issue.template_cell.as_str())),
+            );
+            let location = if compressed.is_empty() {
+                "模板".to_string()
+            } else {
+                format!("模板 {compressed}")
+            };
+            report.push_str(&format!("  {location} —— {message}\n"));
+        }
+    }
+    report
+}
+
+/// Compact console report: failures grouped by error type, then located by
+/// workbook, worksheet, compressed cells and reason.
+fn format_error_report(issues: &[Issue]) -> String {
+    let errors = issues
+        .iter()
+        .filter(|issue| issue.severity == Severity::Error)
+        .collect::<Vec<_>>();
+    format_categorized_findings(&errors)
+}
+
+/// Non-fatal warnings use the same type → workbook/sheet/cell locator as
+/// errors. Detailed rules remain in the result workbook's 运行日志 sheet.
+fn format_warning_summary(issues: &[Issue]) -> String {
+    let warnings = issues
+        .iter()
+        .filter(|issue| issue.severity == Severity::Warning)
+        .collect::<Vec<_>>();
+    if warnings.is_empty() {
+        return String::new();
+    }
+    let files = warnings
+        .iter()
+        .filter(|issue| !issue.source_file.is_empty())
+        .map(|issue| issue.source_file.as_str())
+        .collect::<BTreeSet<_>>();
+    let file_part = if files.is_empty() {
+        String::new()
+    } else {
+        format!("（涉及 {} 份来源文件）", files.len())
+    };
+    let mut report = format!(
+        "⚠ 有 {} 条提醒{file_part}，不影响汇总生成，但请留意：\n",
+        warnings.len()
+    );
+    report.push_str(&format_categorized_findings(&warnings));
+    report.push_str("  以上为分组定位摘要；完整说明见结果文件“运行日志”页。\n");
+    report
+}
+
+fn format_error_summary(checked: usize, issues: &[Issue]) -> Option<String> {
+    let errors = issues
+        .iter()
+        .filter(|issue| issue.severity == Severity::Error)
+        .collect::<Vec<_>>();
+    if errors.is_empty() {
+        return None;
+    }
+    let books = errors
+        .iter()
+        .filter(|issue| !issue.source_file.is_empty())
+        .map(|issue| issue.source_file.as_str())
+        .collect::<BTreeSet<_>>();
+    if books.is_empty() {
+        return None;
+    }
+    let kinds = errors
+        .iter()
+        .map(|issue| issue.code.as_str())
+        .collect::<BTreeSet<_>>();
+    Some(format!(
+        "共检查 {checked} 份工作簿，发现 {} 项错误，涉及 {} 个错误类型、{} 份工作簿；未生成汇总结果。",
+        errors.len(),
+        kinds.len(),
+        books.len()
+    ))
 }
 
 fn execute(request: AggregationRequest, json: bool, cancel: &AtomicBool, threads: usize) -> bool {
@@ -184,6 +553,9 @@ fn execute(request: AggregationRequest, json: bool, cancel: &AtomicBool, threads
             progress: Some(&progress),
         },
     );
+    // An early error returns without the engine's final completion report, so
+    // finish the live speed line with a newline before printing the summary.
+    display.finish_line();
     if json {
         let payload = match &result {
             Ok(result) => serde_json::json!({"ok":true,"result":result}),
@@ -198,26 +570,24 @@ fn execute(request: AggregationRequest, json: bool, cancel: &AtomicBool, threads
             Ok(result) => {
                 println!("已生成：{}", result.output_path.display());
                 print_source_reconciliation(result);
+                print!("{}", format_warning_summary(&result.issues));
                 println!("汇总指令 {} 个。", result.rule_count);
             }
             Err(error) => {
-                eprintln!("{}", error.message);
-                for issue in error
-                    .issues
+                let checked = request
+                    .source_paths
                     .iter()
-                    .filter(|issue| issue.severity == excel_summary::model::Severity::Error)
-                {
-                    eprintln!(
-                        "[{}] 模板 {}!{} 源 {} {}!{}：{}",
-                        issue.code,
-                        issue.template_sheet,
-                        issue.template_cell,
-                        issue.source_file,
-                        issue.source_sheet,
-                        issue.source_cell,
-                        issue.message
-                    );
+                    .filter(|path| {
+                        !path
+                            .file_name()
+                            .is_some_and(|name| name.to_string_lossy().starts_with("~$"))
+                    })
+                    .count();
+                match format_error_summary(checked, &error.issues) {
+                    Some(summary) => eprintln!("{summary}"),
+                    None => eprintln!("{}", error.message),
                 }
+                eprint!("{}", format_error_report(&error.issues));
             }
         }
     }
@@ -313,4 +683,258 @@ fn main() -> std::process::ExitCode {
         }
     }
     std::process::ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_width_counts_cjk_and_fullwidth_punctuation_as_two_columns() {
+        assert_eq!(display_width("汇总完成。"), 10);
+        assert_eq!(display_width("进度 1/10（50%）"), 4 + 1 + 4 + 7);
+        assert_eq!(display_width("abc 123"), 7);
+    }
+
+    #[test]
+    fn live_detail_uses_only_the_filename_from_per_file_message() {
+        assert_eq!(
+            progress_detail("已检查 某机构_2025年1月.xlsx（1/2000）。"),
+            "某机构_2025年1月.xlsx"
+        );
+        assert_eq!(
+            progress_detail("计算完成，正在生成独立结果文件……"),
+            "计算完成，正在生成独立结果文件……"
+        );
+    }
+
+    #[test]
+    fn clipped_detail_never_exceeds_available_columns() {
+        let text = "一个非常非常非常长的机构文件名_2025年1月.xlsx";
+        for limit in [2, 5, 10, 18, 30] {
+            let clipped = clip_tail_width(text, limit);
+            assert!(display_width(&clipped) <= limit, "{limit}: {clipped}");
+        }
+        let clipped = clip_tail_width(text, 20);
+        assert!(clipped.starts_with('…'));
+        assert!(text.ends_with(clipped.trim_start_matches('…')));
+        assert_eq!(clip_tail_width("短名.xlsx", 20), "短名.xlsx");
+    }
+
+    #[test]
+    fn cell_ranges_are_compressed_per_column() {
+        assert_eq!(
+            compress_cells(["A3", "A1", "A2", "B2", "B4"]),
+            "A1:A3, B2, B4"
+        );
+        assert_eq!(compress_cells(["A1", "A2"]), "A1:A2");
+    }
+
+    fn error_issue(
+        code: &str,
+        message: &str,
+        file: &str,
+        sheet: &str,
+        cell: &str,
+        template_sheet: &str,
+        template_cell: &str,
+    ) -> Issue {
+        Issue {
+            severity: Severity::Error,
+            code: code.into(),
+            message: message.into(),
+            source_file: file.into(),
+            source_sheet: sheet.into(),
+            source_cell: cell.into(),
+            template_sheet: template_sheet.into(),
+            template_cell: template_cell.into(),
+        }
+    }
+
+    #[test]
+    fn repeated_errors_of_one_workbook_sheet_and_kind_are_shown_once() {
+        let issues = (1..=103)
+            .map(|row| {
+                error_issue(
+                    "missing_sheet",
+                    "找不到工作表，不能按空白0处理。",
+                    r"C:\数据\错误案例_01_缺少工作表.xlsx",
+                    "业务明细",
+                    &format!("A{row}"),
+                    "业务明细",
+                    &format!("L{row}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        let report = format_error_report(&issues);
+        assert_eq!(
+            report,
+            "【缺少工作表】涉及 1 份工作簿\n  错误案例_01_缺少工作表.xlsx：缺少工作表“业务明细”\n"
+        );
+        assert!(!report.contains("missing_sheet"));
+        assert!(!report.contains("×103"));
+    }
+
+    #[test]
+    fn different_error_kinds_and_workbooks_stay_separate_but_compact() {
+        let first = error_issue(
+            "missing_sheet",
+            "找不到工作表，不能按空白0处理。",
+            r"C:\数据\甲.xlsx",
+            "业务明细",
+            "A1",
+            "业务明细",
+            "L1",
+        );
+        let second = error_issue(
+            "missing_sheet",
+            "找不到工作表，不能按空白0处理。",
+            r"C:\数据\甲.xlsx",
+            "业务明细",
+            "A2",
+            "业务明细",
+            "L2",
+        );
+        let third = error_issue(
+            "invalid_number",
+            "布尔值不是金额或利率，请填写数字。",
+            r"C:\数据\乙.xlsx",
+            "业务明细",
+            "A1",
+            "业务明细",
+            "L1",
+        );
+        let fifth = error_issue(
+            "invalid_number",
+            "不支持的数值类型，请检查是否引用到了日期、表头或非有限数值。",
+            r"C:\数据\甲.xlsx",
+            "业务明细",
+            "A2",
+            "业务明细",
+            "L2",
+        );
+        let fourth = Issue {
+            severity: Severity::Error,
+            code: "invalid_rule".into(),
+            message: "规则格式错误".into(),
+            template_sheet: "业务明细".into(),
+            template_cell: "Z9".into(),
+            ..Issue::default()
+        };
+        let warning = Issue::new(Severity::Warning, "text_as_zero", "不应出现在失败报告");
+        let report = format_error_report(&[first, second, third, fourth, fifth, warning]);
+        assert_eq!(report.matches("【缺少工作表】").count(), 1);
+        assert_eq!(report.matches("【数值无效】").count(), 1);
+        assert_eq!(report.matches("【模板指令无效】").count(), 1);
+        assert!(
+            report.contains("【缺少工作表】涉及 1 份工作簿\n  甲.xlsx：缺少工作表“业务明细”\n")
+        );
+        assert!(report.contains("【数值无效】共 2 处，涉及 2 份工作簿\n"));
+        assert!(
+            report.contains("  乙.xlsx 的 业务明细：A1 —— 布尔值不是金额或利率，请填写数字。\n")
+        );
+        assert!(report.contains("  甲.xlsx 的 业务明细：A2 —— 不支持的数值类型，请检查是否引用到了日期、表头或非有限数值。\n"));
+        assert!(report.contains("【模板指令无效】共 1 处\n  模板 业务明细!Z9 —— 规则格式错误\n"));
+        assert!(!report.contains("text_as_zero"));
+        assert!(!report.contains("missing_sheet"));
+        assert!(!report.contains("invalid_number"));
+        assert!(!report.contains("invalid_rule"));
+    }
+
+    #[test]
+    fn success_summary_alerts_warnings_without_dumping_details() {
+        let mut text = Issue::new(Severity::Warning, "text_as_zero", "原值：非数字文本");
+        text.source_file = r"C:\数据\警告案例_07.xlsx".into();
+        text.source_sheet = "业务明细".into();
+        text.source_cell = "A1".into();
+        let mut blank = Issue::new(Severity::Warning, "blank_rate_with_weight", "利率空白按0%");
+        blank.source_file = r"C:\数据\警告案例_07.xlsx".into();
+        blank.source_sheet = "业务明细".into();
+        blank.source_cell = "A1".into();
+        let mut another_blank =
+            Issue::new(Severity::Warning, "blank_rate_with_weight", "利率空白按0%");
+        another_blank.source_file = r"C:\数据\乙.xlsx".into();
+        another_blank.source_sheet = "业务明细".into();
+        another_blank.source_cell = "B2".into();
+        let mut duplicate = Issue::new(
+            Severity::Warning,
+            "duplicate_source",
+            "与已选文件为同一物理文件，仍参与计算",
+        );
+        duplicate.source_file = r"C:\数据\警告案例_09.xlsx".into();
+        let info = Issue::new(Severity::Info, "template_formula_ignored", "普通公式");
+        let report = format_warning_summary(&[text, blank, another_blank, duplicate, info]);
+        assert!(report.contains("4 条提醒"));
+        assert!(report.contains("涉及 3 份来源文件"));
+        assert!(report.contains("【非数值文字按0处理】共 1 处，涉及 1 份工作簿\n"));
+        assert!(report.contains("  警告案例_07.xlsx 的 业务明细：A1 —— 原值：非数字文本\n"));
+        assert!(report.contains("【利率空白按0%】共 2 处，涉及 2 份工作簿\n"));
+        assert!(report.contains("  警告案例_07.xlsx 的 业务明细：A1 —— 利率空白按0%\n"));
+        assert!(report.contains("  乙.xlsx 的 业务明细：B2 —— 利率空白按0%\n"));
+        assert!(report.contains("【重复来源】共 1 处，涉及 1 份工作簿\n"));
+        assert!(report.contains("  警告案例_09.xlsx —— 与已选文件为同一物理文件，仍参与计算\n"));
+        assert!(report.contains("运行日志”页"));
+        // Raw codes never appear.
+        assert!(!report.contains("duplicate_source"));
+        assert!(!report.contains("blank_rate_with_weight"));
+        assert!(!report.contains("text_as_zero"));
+    }
+
+    #[test]
+    fn error_summary_counts_checked_workbooks_error_types_and_failed_workbooks() {
+        let issues = vec![
+            error_issue(
+                "missing_sheet",
+                "找不到工作表，不能按空白0处理。",
+                r"C:\数据\甲.xlsx",
+                "业务明细",
+                "A1",
+                "业务明细",
+                "L1",
+            ),
+            error_issue(
+                "missing_sheet",
+                "找不到工作表，不能按空白0处理。",
+                r"C:\数据\甲.xlsx",
+                "业务明细",
+                "A2",
+                "业务明细",
+                "L2",
+            ),
+            error_issue(
+                "invalid_number",
+                "布尔值不是金额或利率，请填写数字。",
+                r"C:\数据\乙.xlsx",
+                "业务明细",
+                "A1",
+                "业务明细",
+                "L1",
+            ),
+            error_issue(
+                "invalid_number",
+                "不支持的数值类型，请检查是否引用到了日期、表头或非有限数值。",
+                r"C:\数据\甲.xlsx",
+                "业务明细",
+                "A3",
+                "业务明细",
+                "L3",
+            ),
+            Issue::new(Severity::Warning, "text_as_zero", "warning is not an error"),
+        ];
+        assert_eq!(
+            format_error_summary(2009, &issues).as_deref(),
+            Some(
+                "共检查 2009 份工作簿，发现 4 项错误，涉及 2 个错误类型、2 份工作簿；未生成汇总结果。"
+            )
+        );
+        let warning_only = [Issue::new(Severity::Warning, "text_as_zero", "warning")];
+        assert_eq!(format_error_summary(2009, &warning_only), None);
+        let template_only = [Issue {
+            severity: Severity::Error,
+            code: "invalid_rule".into(),
+            message: "模板规则错误".into(),
+            ..Issue::default()
+        }];
+        assert_eq!(format_error_summary(2009, &template_only), None);
+    }
 }
