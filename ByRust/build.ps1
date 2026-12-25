@@ -62,19 +62,19 @@ if ($LASTEXITCODE -ne 0) { throw '无法读取Cargo元数据。' }
 $version = $metadata.packages[0].version
 $distribution = Join-Path $projectRoot 'dist'
 New-Item -ItemType Directory -Path $distribution -Force | Out-Null
-$compiled = if ($Windows7) { Join-Path $metadata.target_directory "$target/release/excel-summary-rust.exe" } else { Join-Path $metadata.target_directory 'release/excel-summary-rust.exe' }
+$compiled = if ($Windows7) { Join-Path $metadata.target_directory "$target/release/Rust-Summary.exe" } else { Join-Path $metadata.target_directory 'release/Rust-Summary.exe' }
 if ($Windows7) {
     & (Join-Path $rustProject 'verify-win7.ps1') -Executable $compiled -Architecture $Architecture
     if (-not $?) { throw 'Windows7导入检查失败。' }
 }
-$executable = Join-Path $distribution "Excel 模板汇总工具_Rust${variant}_v$version.exe"
+$executable = Join-Path $distribution "Rust-Summary${variant}_v$version.exe"
 Copy-Item -LiteralPath $compiled -Destination $executable -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'config.xlsx') -Destination (Join-Path $distribution 'config.xlsx') -Force
 $manual = Join-Path $projectRoot '使用说明.docx'
 if (-not (Test-Path -LiteralPath $manual)) { throw '缺少使用说明.docx，请将Word使用说明放在项目根目录。' }
 $manualOutput = Join-Path $distribution '使用说明.docx'
 Copy-Item -LiteralPath $manual -Destination $manualOutput -Force
-$zipPath = Join-Path $distribution "Excel 模板汇总工具_Rust${variant}.zip"
+$zipPath = Join-Path $distribution "Rust-Summary${variant}.zip"
 Compress-Archive -LiteralPath @($executable,(Join-Path $distribution 'config.xlsx'),$manualOutput) -DestinationPath $zipPath -Force
 Write-Host "已打包 $executable"
 Write-Host "压缩包 $zipPath"

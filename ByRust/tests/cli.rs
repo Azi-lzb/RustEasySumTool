@@ -1,6 +1,10 @@
 #![cfg(feature = "cli")]
 
-use std::{path::Path, process::Command};
+use std::{
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+};
 
 fn workbook(path: &Path, instructions: bool, zero_total_weight: bool) {
     let mut book = umya_spreadsheet::new_file();
@@ -26,7 +30,7 @@ fn successful_cli_summarizes_warnings_and_points_to_run_log() {
     let output = directory.path().join("result.xlsx");
     workbook(&template, true, false);
     workbook(&source, false, false);
-    let completed = Command::new(env!("CARGO_BIN_EXE_excel-summary-rust"))
+    let completed = Command::new(env!("CARGO_BIN_EXE_Rust-Summary"))
         .arg("--template")
         .arg(&template)
         .arg("--sources")
@@ -88,7 +92,7 @@ fn failed_cli_prints_errors_without_warning_dump() {
     let mut bad = umya_spreadsheet::reader::xlsx::read(&second).unwrap();
     bad.sheet_mut(0).unwrap().set_name("缺少需要的工作表");
     umya_spreadsheet::writer::xlsx::write(&bad, &second).unwrap();
-    let completed = Command::new(env!("CARGO_BIN_EXE_excel-summary-rust"))
+    let completed = Command::new(env!("CARGO_BIN_EXE_Rust-Summary"))
         .arg("--template")
         .arg(&template)
         .arg("--sources")
@@ -115,4 +119,36 @@ fn failed_cli_prints_errors_without_warning_dump() {
     assert!(!terminal.contains("负权重"));
     assert!(!terminal.contains("blank_rate_with_weight"));
     assert!(!output.exists());
+}
+
+#[test]
+fn interactive_menu_lists_new_open_options_and_zero_exits() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_Rust-Summary"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"0\n").unwrap();
+    let completed = child.wait_with_output().unwrap();
+    assert!(completed.status.success());
+    let stdout = String::from_utf8_lossy(&completed.stdout);
+    for expected in [
+        "Rust-Summary",
+        "1. 按模板公式汇总",
+        "2. 打开最近输出文件",
+        "3. 打开输出文件夹",
+        "0. 退出",
+        "输出文件夹：",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "missing menu text: {expected}\n{stdout}"
+        );
+    }
+    assert!(!stdout.contains("2. 退出"));
+    let exe_directory = Path::new(env!("CARGO_BIN_EXE_Rust-Summary"))
+        .parent()
+        .unwrap();
+    assert!(exe_directory.join("输出").is_dir());
 }

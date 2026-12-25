@@ -12,14 +12,14 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
 #[derive(Parser)]
 #[command(
-    name = "Excel 模板汇总工具 Rust",
+    name = "Rust-Summary",
     version,
-    about = "按模板中的汇总指令，合并多份Excel工作簿"
+    about = "Summarize Excel workbooks using template formulas"
 )]
 struct Arguments {
     #[arg(long)]
@@ -593,11 +593,168 @@ fn execute(request: AggregationRequest, json: bool, cancel: &AtomicBool, threads
     }
     result.is_ok()
 }
-fn choose(config: Option<PathBuf>) -> Option<AggregationRequest> {
-    let directory = std::env::current_exe()
+const OUTPUT_DIRECTORY_NAME: &str = "输出";
+const RECENT_STATE_FILE: &str = ".最近输出.txt";
+
+fn executable_directory() -> PathBuf {
+    std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn default_output_directory() -> PathBuf {
+    executable_directory().join(OUTPUT_DIRECTORY_NAME)
+}
+
+fn ensure_output_directory(output_directory: &Path) -> bool {
+    match std::fs::create_dir_all(output_directory) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!(
+                "无法创建输出文件夹：{}（{error}）",
+                output_directory.display()
+            );
+            false
+        }
+    }
+}
+
+/// Persist the newest generated workbook as a filename relative to 输出 so
+/// moving the whole program folder keeps the recent-file menu working.
+fn remember_recent_output(output_directory: &Path, output_path: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(output_directory)?;
+    let name = output_path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "输出文件没有可记录的文件名"))?;
+    std::fs::write(
+        output_directory.join(RECENT_STATE_FILE),
+        name.to_string_lossy().as_bytes(),
+    )
+}
+
+fn latest_output_file(output_directory: &Path) -> Option<PathBuf> {
+    if let Ok(saved) = std::fs::read_to_string(output_directory.join(RECENT_STATE_FILE)) {
+        let name = saved.trim();
+        if !name.is_empty() {
+            let candidate = output_directory.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    // Fallback when the state file is missing or its target was deleted:
+    // pick the most recently modified .xlsx file in the output directory.
+    let mut candidates = std::fs::read_dir(output_directory)
+        .ok()?
+        .filter_map(std::result::Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !path.is_file()
+                || path
+                    .extension()
+                    .is_none_or(|extension| !extension.eq_ignore_ascii_case("xlsx"))
+                || name.starts_with("~$")
+            {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    candidates.into_iter().next().map(|(_, path)| path)
+}
+
+#[cfg(windows)]
+fn open_in_shell(path: &Path) -> bool {
+    if !path.exists() {
+        eprintln!("要打开的文件或文件夹不存在：{}", path.display());
+        return false;
+    }
+    // The executable must not inherit the restrictive ACEs that some
+    // workspaces add to files built inside them: launching Explorer from such
+    // a binary fails with STATUS_DLL_INIT_FAILED (0xC0000142). The distributed
+    // exe is therefore given normal inherited permissions at packaging time;
+    // opening a file or folder needs no administrator rights.
+    launch_explorer(path)
+}
+
+#[cfg(windows)]
+fn launch_explorer(path: &Path) -> bool {
+    match std::process::Command::new("explorer.exe")
+        .arg(path)
+        .status()
+    {
+        Ok(status) => explorer_status_is_success(status.code()),
+        Err(error) => {
+            eprintln!("无法启动系统打开器：{error}");
+            false
+        }
+    }
+}
+
+fn explorer_status_is_success(code: Option<i32>) -> bool {
+    matches!(code, Some(0 | 1))
+}
+
+#[cfg(not(windows))]
+fn open_in_shell(path: &Path) -> bool {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
+        .arg(path)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn open_output_folder(output_directory: &Path) -> bool {
+    if !ensure_output_directory(output_directory) {
+        return false;
+    }
+    if open_in_shell(output_directory) {
+        println!("已打开输出文件夹：{}", output_directory.display());
+        true
+    } else {
+        eprintln!("无法打开输出文件夹：{}", output_directory.display());
+        false
+    }
+}
+
+fn open_recent_output(output_directory: &Path) -> bool {
+    if !ensure_output_directory(output_directory) {
+        return false;
+    }
+    match latest_output_file(output_directory) {
+        Some(path) => {
+            if open_in_shell(&path) {
+                println!("已打开最近输出文件：{}", path.display());
+                true
+            } else {
+                eprintln!("无法打开最近输出文件：{}", path.display());
+                false
+            }
+        }
+        None => {
+            println!(
+                "还没有最近输出文件，请先选择 1 按模板公式汇总。输出文件夹：{}",
+                output_directory.display()
+            );
+            false
+        }
+    }
+}
+
+fn choose(config: Option<PathBuf>, output_directory: &Path) -> Option<AggregationRequest> {
+    let directory = executable_directory();
     let template = rfd::FileDialog::new()
         .set_title("选择汇总模板")
         .set_directory(&directory)
@@ -610,12 +767,8 @@ fn choose(config: Option<PathBuf>) -> Option<AggregationRequest> {
         .add_filter("Excel工作簿", &["xlsx"])
         .pick_files()?;
     println!("已选择{}份来源文件。", sources.len());
-    let output_directory = rfd::FileDialog::new()
-        .set_title("选择结果保存目录")
-        .set_directory(&directory)
-        .pick_folder()?;
     Some(AggregationRequest {
-        output_path: default_output_path(&template, &output_directory),
+        output_path: default_output_path(&template, output_directory),
         template_path: template,
         source_paths: sources,
         config_path: config,
@@ -660,10 +813,15 @@ fn main() -> std::process::ExitCode {
             },
         );
     }
+    let output_directory = default_output_directory();
+    if !ensure_output_directory(&output_directory) {
+        return std::process::ExitCode::from(1);
+    }
     loop {
         println!(
-            "\nExcel 模板汇总工具 Rust v{}\n1. 按模板公式汇总\n2. 退出",
-            env!("CARGO_PKG_VERSION")
+            "\nRust-Summary v{}\n1. 按模板公式汇总\n2. 打开最近输出文件\n3. 打开输出文件夹\n0. 退出\n输出文件夹：{}",
+            env!("CARGO_PKG_VERSION"),
+            output_directory.display()
         );
         let _ = io::stdout().flush();
         let mut selection = String::new();
@@ -672,14 +830,25 @@ fn main() -> std::process::ExitCode {
         }
         match selection.trim() {
             "1" => {
-                if let Some(request) = choose(args.config.clone()) {
-                    execute(request, false, &cancel, args.threads);
+                if let Some(request) = choose(args.config.clone(), &output_directory) {
+                    let output_path = request.output_path.clone();
+                    if execute(request, false, &cancel, args.threads)
+                        && let Err(error) = remember_recent_output(&output_directory, &output_path)
+                    {
+                        eprintln!("提醒：无法记录最近输出文件：{error}");
+                    }
                 } else {
                     println!("已取消选择。");
                 }
             }
-            "2" => break,
-            _ => println!("请输入1或2。"),
+            "2" => {
+                open_recent_output(&output_directory);
+            }
+            "3" => {
+                open_output_folder(&output_directory);
+            }
+            "0" => break,
+            _ => println!("请输入0、1、2或3。"),
         }
     }
     std::process::ExitCode::SUCCESS
@@ -936,5 +1105,48 @@ mod tests {
             ..Issue::default()
         }];
         assert_eq!(format_error_summary(2009, &template_only), None);
+    }
+
+    #[test]
+    fn output_directory_is_created_and_recent_result_is_remembered_by_filename() {
+        let root = tempfile::tempdir().unwrap();
+        let output_directory = root.path().join(OUTPUT_DIRECTORY_NAME);
+        assert!(ensure_output_directory(&output_directory));
+        assert!(output_directory.is_dir());
+        assert_eq!(latest_output_file(&output_directory), None);
+
+        let result = output_directory.join("模板_汇总_20261225_090000_000001.xlsx");
+        std::fs::write(&result, b"generated result").unwrap();
+        remember_recent_output(&output_directory, &result).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(output_directory.join(RECENT_STATE_FILE)).unwrap(),
+            "模板_汇总_20261225_090000_000001.xlsx"
+        );
+        assert_eq!(latest_output_file(&output_directory), Some(result));
+    }
+
+    #[test]
+    fn missing_recent_target_falls_back_to_latest_existing_xlsx_and_ignores_lock_files() {
+        let root = tempfile::tempdir().unwrap();
+        let output_directory = root.path().join(OUTPUT_DIRECTORY_NAME);
+        ensure_output_directory(&output_directory);
+        let report = output_directory.join("已有的_汇总_结果.xlsx");
+        std::fs::write(&report, b"existing report").unwrap();
+        std::fs::write(output_directory.join("~$锁文件.xlsx"), b"lock").unwrap();
+        std::fs::write(
+            output_directory.join(RECENT_STATE_FILE),
+            "已经被删除的结果.xlsx",
+        )
+        .unwrap();
+        assert_eq!(latest_output_file(&output_directory), Some(report));
+    }
+
+    #[test]
+    fn explorer_exit_codes_zero_and_one_are_both_success() {
+        assert!(explorer_status_is_success(Some(0)));
+        assert!(explorer_status_is_success(Some(1)));
+        assert!(!explorer_status_is_success(Some(2)));
+        assert!(!explorer_status_is_success(Some(-1)));
+        assert!(!explorer_status_is_success(None));
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "excel-summary-rust"
-version = "0.6.16"
+version = "0.6.31"
 edition = "2024"
 description = "Excel template aggregation library and desktop CLI"
 
@@ -13,7 +13,7 @@ name = "excel_summary"
 path = "src/lib.rs"
 
 [[bin]]
-name = "excel-summary-rust"
+name = "Rust-Summary"
 path = "src/main.rs"
 required-features = ["cli"]
 

@@ -12,7 +12,7 @@ fn win7_executable_has_no_known_newer_loader_imports() {
     let result = std::process::Command::new(shell)
         .args(["-NoProfile", "-NonInteractive", "-File"])
         .arg(checker)
-        .args(["-Executable", env!("CARGO_BIN_EXE_excel-summary-rust")])
+        .args(["-Executable", env!("CARGO_BIN_EXE_Rust-Summary")])
         .args(["-Architecture", architecture])
         .output()
         .unwrap();
